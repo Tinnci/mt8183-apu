@@ -23,6 +23,13 @@ APU_VEC_RELU = 2
 APU_VEC_SIGMOID = 3
 APU_VEC_SOFTMAX = 4
 
+APU_GRAPH_BO_NONE = 0xFF
+APU_GRAPH_OP_GEMM_I8 = 1
+APU_GRAPH_OP_CONV2D_I8 = 2
+APU_GRAPH_OP_DEPTHWISE_CONV2D_I8 = 3
+APU_GRAPH_OP_AVGPOOL_I8 = 4
+APU_GRAPH_OP_SHIFT_CONCAT_I8 = 5
+
 
 class ApuInfoReply(ctypes.Structure):
     _pack_ = 1
@@ -58,6 +65,83 @@ class ApuConv2dI8Args(ctypes.Structure):
         ("shift", ctypes.c_int32),
         ("flags", ctypes.c_uint32),
         ("has_bias", ctypes.c_uint32),
+    ]
+
+
+class ApuGemmI8Args(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("m", ctypes.c_uint32),
+        ("n", ctypes.c_uint32),
+        ("k", ctypes.c_uint32),
+        ("zp_a", ctypes.c_int32),
+        ("zp_b", ctypes.c_int32),
+        ("zp_out", ctypes.c_int32),
+        ("mult", ctypes.c_int32),
+        ("shift", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("has_bias", ctypes.c_uint32),
+    ]
+
+
+class ApuAvgpoolI8Args(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("in_h", ctypes.c_uint32),
+        ("in_w", ctypes.c_uint32),
+        ("in_c", ctypes.c_uint32),
+        ("out_h", ctypes.c_uint32),
+        ("out_w", ctypes.c_uint32),
+        ("kh", ctypes.c_uint32),
+        ("kw", ctypes.c_uint32),
+        ("stride_h", ctypes.c_uint32),
+        ("stride_w", ctypes.c_uint32),
+        ("pad_top", ctypes.c_uint32),
+        ("pad_left", ctypes.c_uint32),
+        ("zp_in", ctypes.c_int32),
+        ("zp_out", ctypes.c_int32),
+        ("mult", ctypes.c_int32),
+        ("shift", ctypes.c_int32),
+        ("act_min", ctypes.c_int32),
+        ("act_max", ctypes.c_int32),
+    ]
+
+
+class ApuShiftConcatI8Args(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("total_rows", ctypes.c_uint32),
+        ("new_rows", ctypes.c_uint32),
+        ("row_bytes", ctypes.c_uint32),
+    ]
+
+
+class ApuGraphStepUnion(ctypes.Union):
+    _pack_ = 1
+    _fields_ = [
+        ("gemm", ApuGemmI8Args),
+        ("conv", ApuConv2dI8Args),
+        ("avgpool", ApuAvgpoolI8Args),
+        ("shift_concat", ApuShiftConcatI8Args),
+    ]
+
+
+class ApuGraphStep(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("op", ctypes.c_uint8),
+        ("a_bo", ctypes.c_uint8),
+        ("b_bo", ctypes.c_uint8),
+        ("c_bo", ctypes.c_uint8),
+        ("bias_bo", ctypes.c_uint8),
+        ("qparams_bo", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint16),
+        ("a_off", ctypes.c_uint32),
+        ("b_off", ctypes.c_uint32),
+        ("c_off", ctypes.c_uint32),
+        ("bias_off", ctypes.c_uint32),
+        ("qparams_off", ctypes.c_uint32),
+        ("u", ApuGraphStepUnion),
     ]
 
 
@@ -127,6 +211,17 @@ _lib.mtk_apu_vec_op_f32.argtypes = [
 ]
 _lib.mtk_apu_vec_op_f32.restype = ctypes.c_int
 
+_lib.mtk_apu_bo_da.argtypes = [ctypes.c_void_p]
+_lib.mtk_apu_bo_da.restype = ctypes.c_uint64
+
+_lib.mtk_apu_exec_graph.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32,
+    ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
+]
+_lib.mtk_apu_exec_graph.restype = ctypes.c_int
+
 
 def _as_c_array(data, typecode):
     """Return a contiguous ctypes-compatible buffer plus C pointer for *data*."""
@@ -171,6 +266,10 @@ class APUBuffer:
         self._bo = _lib.mtk_apu_bo_alloc(ctx, self.size)
         if not self._bo:
             raise MemoryError(f"Failed to allocate APU BO of {self.size} bytes")
+
+    @property
+    def da(self) -> int:
+        return int(_lib.mtk_apu_bo_da(self._bo)) if self._bo else 0
 
     def write(self, data, size: int | None = None) -> None:
         buf = bytes(data) if not isinstance(data, (bytes, bytearray, memoryview)) else data
@@ -341,6 +440,19 @@ class MTKAPU:
         if rc < 0:
             raise OSError(-rc, f"mtk_apu_vec_op_f32 failed on core {core}")
         return c_buf, cyc.value
+
+    def exec_graph(self, bo_steps, num_steps, data_bos, flags=0, core=0, timeout_ms=20000):
+        """Execute a precompiled step list on VP6 in a single RPMsg round-trip."""
+        arr_t = ctypes.c_void_p * len(data_bos)
+        bo_arr = arr_t(*(bo._bo for bo in data_bos))
+        cyc = ctypes.c_uint32(0)
+        rc = _lib.mtk_apu_exec_graph(
+            self._ctx, core, bo_steps._bo, num_steps,
+            bo_arr, len(data_bos), flags, ctypes.byref(cyc), timeout_ms,
+        )
+        if rc < 0:
+            raise OSError(-rc, f"mtk_apu_exec_graph failed on core {core}")
+        return cyc.value
 
     @staticmethod
     def run_dual_core(tasks):

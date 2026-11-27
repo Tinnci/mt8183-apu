@@ -34,6 +34,19 @@ for _p in APU_PATHS:
 
 from mtk_apu import APU_GEMM_FLAG_OUT_I32, APU_GEMM_FLAG_RELU, MTKAPU
 
+try:
+    from vp6_microwakeword import (
+        DEFAULT_CONFIG_PATH as MWW_CONFIG_PATH,
+        DEFAULT_FE_LIB_PATH as MWW_FE_LIB_PATH,
+        DEFAULT_MODEL_PATH as MWW_MODEL_PATH,
+        VP6MicroWakeWord,
+    )
+except Exception:
+    VP6MicroWakeWord = None  # type: ignore[misc,assignment]
+    MWW_MODEL_PATH = Path("/opt/mtk-apu/models/alexa.tflite")
+    MWW_CONFIG_PATH = Path("/opt/mtk-apu/models/alexa.json")
+    MWW_FE_LIB_PATH = Path("/opt/mtk-apu/libmicro_frontend.so")
+
 LOG = logging.getLogger("vp6-vad-proxy")
 
 # 16 selected DFT bin indices out of 256 samples @ 16 kHz (62.5 Hz / bin):
@@ -47,6 +60,7 @@ STATE_IDLE = "idle"
 STATE_PRIMING = "priming"
 STATE_ACTIVE = "active"
 STATE_PASSTHROUGH = "passthrough"
+STATE_NATIVE_MWW = "native_mww"
 
 AVAIL_TOPIC = "kukui/vp6_npu/vad/availability"
 
@@ -277,11 +291,23 @@ async def _read_wyoming_frame(
     return hdr, line, data, payload
 
 
+def _encode_wyoming_frame(ev_type: str, data: Optional[dict] = None) -> bytes:
+    """Serialize a Wyoming JSONL event header (with data_length when data is non-empty)."""
+    if data:
+        data_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        hdr = {"type": ev_type, "version": "1.5.2", "data_length": len(data_bytes)}
+        return json.dumps(hdr, separators=(",", ":")).encode("utf-8") + b"\n" + data_bytes
+    hdr = {"type": ev_type, "version": "1.5.2"}
+    return json.dumps(hdr, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 class WyomingVADProxyServer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.vad_lock = asyncio.Lock()
         self.vad: Optional[VP6AudioVAD] = None
+        self.mww: Optional[object] = None
+        self.mode = "initializing"
         self._last_vad_err_log = 0.0
         self._vad_was_lost = False
         self.stop_event = asyncio.Event()
@@ -291,15 +317,19 @@ class WyomingVADProxyServer:
         # Live telemetry counters (initialized before MQTT so on_connect can read them)
         self.total_chunks = 0
         self.forwarded_chunks = 0
+        self.detections = 0
         self.last_score = 0.0
+        self.last_prob = 0.0
+        self.last_avg_prob = 0.0
         self.last_rms = 0.0
         self.last_cycles = 0
         self.last_vp6_ms = 0.0
         self.gate_state = STATE_PASSTHROUGH
         self.last_mqtt_pub = 0.0
         self.last_published_voice: Optional[str] = None
+        self._detect_active_until = 0.0
 
-        self._try_init_vad_sync()
+        self._try_init_engine_sync()
 
         self.mqtt = MQTTLiteClient(
             args.mqtt_host,
@@ -312,11 +342,50 @@ class WyomingVADProxyServer:
             on_connect=self._on_mqtt_connect,
         )
 
-    def _try_init_vad_sync(self) -> bool:
-        if self.vad is not None:
+    def _mww_available(self) -> bool:
+        return (
+            VP6MicroWakeWord is not None
+            and Path(self.args.mww_model).exists()
+            and Path(self.args.mww_fe_lib).exists()
+        )
+
+    def _try_init_engine_sync(self) -> bool:
+        req_mode = getattr(self.args, "mode", "auto")
+        if self.mww is not None or self.vad is not None:
             return True
+
+        # Try native VP6 Core 0 microWakeWord first when enabled
+        if req_mode in ("auto", "mww") and self._mww_available():
+            try:
+                self.mww = VP6MicroWakeWord(
+                    model_path=self.args.mww_model,
+                    config_path=self.args.mww_config,
+                    fe_lib_path=self.args.mww_fe_lib,
+                    core=self.args.core,
+                )
+                self.mode = "native_mww"
+                self.gate_state = STATE_NATIVE_MWW
+                self._vad_was_lost = False
+                LOG.info(
+                    "Initialized native VP6 Core %d microWakeWord (%s, cutoff=%.2f, win=%d)",
+                    self.args.core,
+                    self.mww.wake_word,
+                    self.mww.probability_cutoff,
+                    self.mww.sliding_window_size,
+                )
+                return True
+            except Exception as exc:
+                self.mww = None
+                LOG.warning("VP6 Core %d microWakeWord init failed (%s)", self.args.core, exc)
+                if req_mode == "mww":
+                    self._vad_was_lost = True
+                    self.mode = "failover_proxy"
+                    self.gate_state = STATE_PASSTHROUGH
+                    return False
+
         try:
             self.vad = VP6AudioVAD(core=self.args.core)
+            self.mode = "vad_proxy"
             if self._vad_was_lost:
                 LOG.info("Recovered VP6 Core %d Audio VAD", self.args.core)
             else:
@@ -327,13 +396,21 @@ class WyomingVADProxyServer:
             return True
         except Exception as exc:
             self._vad_was_lost = True
+            self.mode = "failover_proxy"
+            self.gate_state = STATE_PASSTHROUGH
             now = time.monotonic()
             if (now - self._last_vad_err_log) >= 30.0:
                 self._last_vad_err_log = now
                 LOG.warning("VP6 Core %d unavailable (%s) -> fail-open passthrough mode", self.args.core, exc)
             return False
 
-    def _drop_vad_sync(self, reason: str) -> None:
+    def _drop_engine_sync(self, reason: str) -> None:
+        if self.mww is not None:
+            try:
+                self.mww.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self.mww = None
         if self.vad is not None:
             try:
                 self.vad.close()
@@ -341,9 +418,11 @@ class WyomingVADProxyServer:
                 pass
             self.vad = None
         self._vad_was_lost = True
+        self.mode = "failover_proxy"
         self.gate_state = STATE_PASSTHROUGH
         self._last_vad_err_log = time.monotonic()
-        LOG.warning("VP6 Core %d VAD error (%s) -> fail-open passthrough mode", self.args.core, reason)
+        LOG.warning("VP6 Core %d engine error (%s) -> hot-standby failover to %s:%d",
+                    self.args.core, reason, self.args.upstream_host, self.args.upstream_port)
 
     def _publish_discovery(self, client: Optional[MQTTLiteClient] = None) -> None:
         c = client or self.mqtt
@@ -378,12 +457,17 @@ class WyomingVADProxyServer:
             },
         )
 
-    def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int]]:
-        voice_on = "ON" if self.gate_state == STATE_ACTIVE else "OFF"
+    def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int | str]]:
+        now = time.monotonic()
+        voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
-        attrs: dict[str, float | int] = {
+        attrs: dict[str, float | int | str] = {
+            "mode": self.mode,
             "forwarded_pct": fwd_pct,
             "speech_score": round(self.last_score, 3),
+            "prob": round(self.last_prob, 4),
+            "avg_prob": round(self.last_avg_prob, 4),
+            "detections": self.detections,
             "rms": round(self.last_rms, 1),
             "vp6_cycles": self.last_cycles,
             "vp6_ms": round(self.last_vp6_ms, 2),
@@ -393,7 +477,7 @@ class WyomingVADProxyServer:
         return voice_on, self.gate_state, attrs
 
     def _publish_snapshot_sync(
-        self, client: MQTTLiteClient, voice_on: str, gate_state: str, attrs: dict[str, float | int]
+        self, client: MQTTLiteClient, voice_on: str, gate_state: str, attrs: dict[str, float | int | str]
     ) -> None:
         client.publish("kukui/vp6_npu/vad/voice", voice_on, retain=True)
         client.publish("kukui/vp6_npu/vad/state", gate_state, retain=True)
@@ -407,7 +491,7 @@ class WyomingVADProxyServer:
         LOG.info("MQTT connected: published HA discovery and availability=online")
 
     async def _send_telemetry_async(
-        self, voice_on: str, gate_state: str, attrs: dict[str, float | int]
+        self, voice_on: str, gate_state: str, attrs: dict[str, float | int | str]
     ) -> None:
         try:
             async with self._mqtt_publish_lock:
@@ -419,7 +503,7 @@ class WyomingVADProxyServer:
 
     def _schedule_telemetry(self, force: bool = False) -> None:
         now = time.monotonic()
-        voice_on = "ON" if self.gate_state == STATE_ACTIVE else "OFF"
+        voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         if not force and voice_on == self.last_published_voice and (now - self.last_mqtt_pub) < 5.0:
             return
         if self._mqtt_task_busy and not force:
@@ -430,18 +514,11 @@ class WyomingVADProxyServer:
         voice_s, gate_s, attrs = self._snapshot_telemetry()
         asyncio.create_task(self._send_telemetry_async(voice_s, gate_s, attrs))
 
-    async def handle_client(
-        self, client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter
-    ) -> None:
-        peer = client_w.get_extra_info("peername")
-        LOG.info("Wyoming client connected: %s", peer)
-        up_r: Optional[asyncio.StreamReader] = None
-        up_w: Optional[asyncio.StreamWriter] = None
-
+    async def _open_upstream(self) -> tuple[Optional[asyncio.StreamReader], Optional[asyncio.StreamWriter]]:
         retry_delays = (0.5, 1.0, 2.0, 2.0, 3.0)
         last_exc: Optional[OSError] = None
         for attempt, delay in enumerate(retry_delays):
-            if self.stop_event.is_set() or client_r.at_eof():
+            if self.stop_event.is_set():
                 break
             try:
                 up_r, up_w = await asyncio.wait_for(
@@ -453,7 +530,7 @@ class WyomingVADProxyServer:
                         "Connected to upstream wakeword %s:%d on attempt %d",
                         self.args.upstream_host, self.args.upstream_port, attempt + 1,
                     )
-                break
+                return up_r, up_w
             except (OSError, asyncio.TimeoutError) as exc:
                 last_exc = exc  # type: ignore[assignment]
                 if attempt == 0:
@@ -466,187 +543,326 @@ class WyomingVADProxyServer:
                         await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
                     except asyncio.TimeoutError:
                         pass
+        LOG.error(
+            "Failed connecting to upstream wakeword %s:%d after %d attempts: %s",
+            self.args.upstream_host, self.args.upstream_port, len(retry_delays), last_exc,
+        )
+        return None, None
 
-        if up_r is None or up_w is None:
-            LOG.error(
-                "Failed connecting to upstream wakeword %s:%d after %d attempts: %s",
-                self.args.upstream_host, self.args.upstream_port, len(retry_delays), last_exc,
-            )
-            client_w.close()
-            try:
-                await client_w.wait_closed()
-            except Exception:
-                pass
-            return
+    async def handle_client(
+        self, client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter
+    ) -> None:
+        peer = client_w.get_extra_info("peername")
+        LOG.info("Wyoming client connected: %s (mode=%s)", peer, self.mode)
+        up_r: Optional[asyncio.StreamReader] = None
+        up_w: Optional[asyncio.StreamWriter] = None
+        up_task: Optional[asyncio.Task[None]] = None
 
-        async def pump_upstream_to_client() -> None:
-            try:
-                while True:
-                    frame = await _read_wyoming_frame(up_r)
-                    if frame is None:
-                        break
-                    hdr, line, data, payload = frame
-                    if hdr.get("type") == "detection":
-                        LOG.info("Upstream wakeword DETECTION: %s", hdr.get("data"))
-                    client_w.write(line + data + payload)
+        async def ensure_upstream() -> bool:
+            nonlocal up_r, up_w, up_task
+            if up_w is not None:
+                return True
+            up_r, up_w = await self._open_upstream()
+            if up_r is None or up_w is None:
+                return False
+
+            async def pump_upstream_to_client() -> None:
+                try:
+                    while True:
+                        assert up_r is not None
+                        frame = await _read_wyoming_frame(up_r)
+                        if frame is None:
+                            break
+                        hdr, line, data, payload = frame
+                        if hdr.get("type") == "detection":
+                            LOG.info("Upstream wakeword DETECTION: %s", hdr.get("data"))
+                        client_w.write(line + data + payload)
+                        await client_w.drain()
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    pass
+
+            up_task = asyncio.create_task(pump_upstream_to_client())
+            return True
+
+        pcm_accum = bytearray()
+        preroll: deque[bytes] = deque(maxlen=self.args.preroll_chunks)
+        priming_until = 0.0
+        active_until = 0.0
+        state = STATE_NATIVE_MWW if self.mww is not None else (STATE_PASSTHROUGH if self.vad is None else STATE_PRIMING)
+        stream_rate = 16000
+        stream_width = 2
+        stream_channels = 1
+        last_detect_names: list[str] = ["alexa"]
+        last_detect_frame: Optional[bytes] = None
+        last_audio_start_frame: Optional[bytes] = None
+        cooldown_until = 0.0
+        streaming_native = self.mww is not None
+
+        try:
+            while not self.stop_event.is_set():
+                frame = await _read_wyoming_frame(client_r)
+                if frame is None:
+                    break
+                hdr, line, data, payload = frame
+                ev_type = hdr.get("type")
+                raw_frame = line + data + payload
+                ev_data = json.loads(data.decode("utf-8")) if data else hdr.get("data", {})
+
+                if ev_type == "describe" and self.mww is not None:
+                    mww = self.mww
+                    info_payload = {
+                        "wake": [
+                            {
+                                "name": "vp6-microwakeword",
+                                "description": "Native MT8183 VP6 Core 0 microWakeWord",
+                                "attribution": {"name": "ESPHome microWakeWord", "url": "https://github.com/esphome/micro-wake-word-models"},
+                                "installed": True,
+                                "version": "2.0.0",
+                                "models": [
+                                    {
+                                        "name": "alexa",
+                                        "description": "Alexa (VP6 Core 0 INT8)",
+                                        "attribution": {"name": "Kevin Ahrendt", "url": "https://www.kevinahrendt.com/"},
+                                        "installed": True,
+                                        "languages": ["en"],
+                                        "phrase": getattr(mww, "wake_word", "Alexa"),
+                                        "version": "2.0.0",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                    client_w.write(_encode_wyoming_frame("info", info_payload))
                     await client_w.drain()
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                pass
+                    continue
 
-        async def pump_client_to_upstream() -> None:
-            pcm_accum = bytearray()
-            # Keep ~0.8 s pre-roll chunks (at 32-80 ms/chunk -> ~30 chunks)
-            preroll: deque[bytes] = deque(maxlen=self.args.preroll_chunks)
-            priming_until = 0.0
-            active_until = 0.0
-            state = STATE_PASSTHROUGH if self.vad is None else STATE_PRIMING
-            stream_rate = 16000
-            stream_width = 2
-            stream_channels = 1
-
-            try:
-                while True:
-                    frame = await _read_wyoming_frame(client_r)
-                    if frame is None:
-                        break
-                    hdr, line, data, payload = frame
-                    ev_type = hdr.get("type")
-                    raw_frame = line + data + payload
-
-                    if ev_type != "audio-chunk":
-                        if ev_type == "audio-start":
-                            info = json.loads(data.decode("utf-8")) if data else hdr.get("data", {})
-                            stream_rate = int(info.get("rate", 16000))
-                            stream_width = int(info.get("width", 2))
-                            stream_channels = int(info.get("channels", 1))
-                            pcm_accum.clear()
-                            preroll.clear()
-                            now = time.monotonic()
-                            if self.vad is None:
-                                state = STATE_PASSTHROUGH
-                            else:
-                                state = STATE_PRIMING
-                                priming_until = now + self.args.priming_s
-                                active_until = 0.0
-                            self.gate_state = state
-                            self._schedule_telemetry(force=True)
-                        elif ev_type == "audio-stop":
-                            pcm_accum.clear()
-                            preroll.clear()
-                            state = STATE_PASSTHROUGH if self.vad is None else STATE_IDLE
-                            self.gate_state = state
-                            self._schedule_telemetry(force=True)
-
-                        up_w.write(raw_frame)
-                        await up_w.drain()
+                if ev_type == "detect":
+                    names = list(ev_data.get("names") or []) if isinstance(ev_data, dict) else []
+                    last_detect_names = names or ["alexa"]
+                    last_detect_frame = raw_frame
+                    wants_alexa = (not names) or any(n.lower() == "alexa" for n in names)
+                    if self.mww is not None and wants_alexa:
+                        streaming_native = True
+                        self.mode = "native_mww"
+                        self.gate_state = STATE_NATIVE_MWW
                         continue
+                    streaming_native = False
+                    if up_w is None:
+                        if not await ensure_upstream():
+                            break
+                    assert up_w is not None
+                    up_w.write(raw_frame)
+                    await up_w.drain()
+                    continue
 
-                    # Handle audio-chunk
-                    self.total_chunks += 1
+                if ev_type == "audio-start":
+                    if isinstance(ev_data, dict):
+                        stream_rate = int(ev_data.get("rate", 16000))
+                        stream_width = int(ev_data.get("width", 2))
+                        stream_channels = int(ev_data.get("channels", 1))
+                    last_audio_start_frame = raw_frame
+                    pcm_accum.clear()
+                    preroll.clear()
                     now = time.monotonic()
-                    vad = self.vad
-
-                    # Fail-open or non-16kHz-mono -> direct forward
-                    if vad is None or stream_rate != 16000 or stream_width != 2 or stream_channels != 1:
-                        prev_gate = self.gate_state
-                        state = STATE_PASSTHROUGH
-                        self.gate_state = STATE_PASSTHROUGH
-                        self.forwarded_chunks += 1
+                    if self.mww is not None and streaming_native and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
+                        async with self.vad_lock:
+                            if self.mww is not None:
+                                await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
+                        state = STATE_NATIVE_MWW
+                        self.gate_state = STATE_NATIVE_MWW
+                        self._schedule_telemetry(force=True)
+                        continue
+                    if self.vad is None and up_w is None:
+                        if not await ensure_upstream():
+                            break
+                    if up_w is not None:
                         up_w.write(raw_frame)
                         await up_w.drain()
-                        self._schedule_telemetry(force=(prev_gate != STATE_PASSTHROUGH))
+                    state = STATE_PASSTHROUGH if self.vad is None else STATE_PRIMING
+                    priming_until = now + self.args.priming_s
+                    active_until = 0.0
+                    self.gate_state = state
+                    self._schedule_telemetry(force=True)
+                    continue
+
+                if ev_type == "audio-stop":
+                    pcm_accum.clear()
+                    preroll.clear()
+                    if up_w is not None:
+                        up_w.write(raw_frame)
+                        await up_w.drain()
+                    state = STATE_NATIVE_MWW if self.mww is not None else (STATE_PASSTHROUGH if self.vad is None else STATE_IDLE)
+                    self.gate_state = state
+                    self._schedule_telemetry(force=True)
+                    continue
+
+                if ev_type != "audio-chunk":
+                    if up_w is not None:
+                        up_w.write(raw_frame)
+                        await up_w.drain()
+                    continue
+
+                # Handle audio-chunk
+                self.total_chunks += 1
+                now = time.monotonic()
+
+                # Native VP6 Core 0 microWakeWord path
+                if streaming_native and self.mww is not None and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
+                    try:
+                        async with self.vad_lock:
+                            cur_mww = self.mww
+                            if cur_mww is None:
+                                raise RuntimeError("VP6 microWakeWord unavailable")
+                            chunk_res = await asyncio.to_thread(cur_mww.process_pcm, payload)  # type: ignore[attr-defined]
+                        if chunk_res:
+                            last_r = chunk_res[-1]
+                            self.last_prob = float(last_r["prob"])
+                            self.last_avg_prob = float(last_r["avg_prob"])
+                            self.last_score = self.last_avg_prob
+                            self.last_cycles = int(last_r["cycles"])
+                            self.last_vp6_ms = float(last_r["vp6_ms"])
+                            det_hit = any(r["detected"] for r in chunk_res)
+                            if det_hit and now >= cooldown_until:
+                                cooldown_until = now + self.args.cooldown_s
+                                self.detections += 1
+                                self._detect_active_until = now + self.args.hangover_s
+                                ts_ns = time.monotonic_ns()
+                                det_name = last_detect_names[0] if last_detect_names else "alexa"
+                                LOG.info(
+                                    "VP6 Core %d NATIVE DETECTION '%s' (avg_prob=%.4f, vp6=%.2f ms)",
+                                    self.args.core, det_name, self.last_avg_prob, self.last_vp6_ms,
+                                )
+                                client_w.write(_encode_wyoming_frame("detection", {"name": det_name, "timestamp": ts_ns}))
+                                await client_w.drain()
+                                async with self.vad_lock:
+                                    if self.mww is not None:
+                                        await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
+                                self._schedule_telemetry(force=True)
+                                continue
+                        self._schedule_telemetry()
+                        continue
+                    except Exception as exc:
+                        async with self.vad_lock:
+                            await asyncio.to_thread(self._drop_engine_sync, str(exc))
+                        streaming_native = False
+                        if not await ensure_upstream():
+                            break
+                        assert up_w is not None
+                        if last_detect_frame:
+                            up_w.write(last_detect_frame)
+                        if last_audio_start_frame:
+                            up_w.write(last_audio_start_frame)
+                        up_w.write(raw_frame)
+                        await up_w.drain()
+                        self.forwarded_chunks += 1
+                        self._schedule_telemetry(force=True)
                         continue
 
-                    if state == STATE_PASSTHROUGH:
-                        # VP6 Core 0 recovered mid-stream: smoothly re-engage with priming
-                        state = STATE_PRIMING
-                        priming_until = now + self.args.priming_s
-                        active_until = 0.0
+                # Hot-standby / VAD-proxy upstream path
+                if up_w is None:
+                    if not await ensure_upstream():
+                        break
+                    assert up_w is not None
+                    if last_detect_frame:
+                        up_w.write(last_detect_frame)
+                    if last_audio_start_frame:
+                        up_w.write(last_audio_start_frame)
+                assert up_w is not None
+
+                vad = self.vad
+                if vad is None or stream_rate != 16000 or stream_width != 2 or stream_channels != 1:
+                    prev_gate = self.gate_state
+                    state = STATE_PASSTHROUGH
+                    self.gate_state = STATE_PASSTHROUGH
+                    self.forwarded_chunks += 1
+                    up_w.write(raw_frame)
+                    await up_w.drain()
+                    self._schedule_telemetry(force=(prev_gate != STATE_PASSTHROUGH))
+                    continue
+
+                if state == STATE_PASSTHROUGH:
+                    state = STATE_PRIMING
+                    priming_until = now + self.args.priming_s
+                    active_until = 0.0
+                    pcm_accum.clear()
+                    preroll.clear()
+                    self.gate_state = state
+                    LOG.info("VP6 Core %d recovered mid-stream -> re-engaging VAD", self.args.core)
+                    self._schedule_telemetry(force=True)
+                elif state == STATE_PRIMING and now >= priming_until:
+                    state = STATE_IDLE
+
+                pcm_accum.extend(payload)
+                win_bytes = VP6AudioVAD.WINDOW_SAMPLES * 2
+                if len(pcm_accum) > win_bytes * 4:
+                    del pcm_accum[:-win_bytes]
+
+                vad_triggered = False
+                if len(pcm_accum) >= win_bytes:
+                    window = bytes(pcm_accum[:win_bytes])
+                    del pcm_accum[:win_bytes]
+                    try:
+                        async with self.vad_lock:
+                            cur_vad = self.vad
+                            if cur_vad is None:
+                                raise RuntimeError("VP6 VAD unavailable")
+                            res = await asyncio.to_thread(cur_vad.evaluate, window)
+                        self.last_score = float(res["score"])
+                        self.last_rms = float(res["rms"])
+                        self.last_cycles = int(res["cycles"])
+                        self.last_vp6_ms = float(res["vp6_ms"])
+                        if self.last_score >= self.args.threshold and self.last_rms >= self.args.min_rms:
+                            vad_triggered = True
+                    except Exception as exc:
+                        async with self.vad_lock:
+                            await asyncio.to_thread(self._drop_engine_sync, str(exc))
+                        state = STATE_PASSTHROUGH
                         pcm_accum.clear()
                         preroll.clear()
-                        self.gate_state = state
-                        LOG.info("VP6 Core %d recovered mid-stream -> re-engaging VAD", self.args.core)
-                        self._schedule_telemetry(force=True)
-                    elif state == STATE_PRIMING and now >= priming_until:
-                        state = STATE_IDLE
-
-                    pcm_accum.extend(payload)
-                    win_bytes = VP6AudioVAD.WINDOW_SAMPLES * 2
-                    if len(pcm_accum) > win_bytes * 4:
-                        del pcm_accum[:-win_bytes]
-
-                    vad_triggered = False
-                    if len(pcm_accum) >= win_bytes:
-                        # Take 160 ms window
-                        window = bytes(pcm_accum[:win_bytes])
-                        del pcm_accum[:win_bytes]
-                        try:
-                            async with self.vad_lock:
-                                cur_vad = self.vad
-                                if cur_vad is None:
-                                    raise RuntimeError("VP6 VAD unavailable")
-                                res = await asyncio.to_thread(cur_vad.evaluate, window)
-                            self.last_score = float(res["score"])
-                            self.last_rms = float(res["rms"])
-                            self.last_cycles = int(res["cycles"])
-                            self.last_vp6_ms = float(res["vp6_ms"])
-                            if self.last_score >= self.args.threshold and self.last_rms >= self.args.min_rms:
-                                vad_triggered = True
-                        except Exception as exc:
-                            async with self.vad_lock:
-                                await asyncio.to_thread(self._drop_vad_sync, str(exc))
-                            state = STATE_PASSTHROUGH
-                            pcm_accum.clear()
-                            preroll.clear()
-                            self.forwarded_chunks += 1
-                            up_w.write(raw_frame)
-                            await up_w.drain()
-                            self._schedule_telemetry(force=True)
-                            continue
-
-                    if vad_triggered:
-                        if state == STATE_IDLE:
-                            # Flush pre-roll first so start of wake word is never clipped
-                            if preroll:
-                                for prev in preroll:
-                                    up_w.write(prev)
-                                    self.forwarded_chunks += 1
-                                preroll.clear()
-                        state = STATE_ACTIVE
-                        active_until = now + self.args.hangover_s
-                    elif state == STATE_ACTIVE and now >= active_until:
-                        state = STATE_IDLE
-
-                    self.gate_state = state
-                    if state in (STATE_PRIMING, STATE_ACTIVE):
+                        self.forwarded_chunks += 1
                         up_w.write(raw_frame)
                         await up_w.drain()
-                        self.forwarded_chunks += 1
-                    else:
-                        preroll.append(raw_frame)
+                        self._schedule_telemetry(force=True)
+                        continue
 
-                    self._schedule_telemetry()
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                pass
+                if vad_triggered:
+                    if state == STATE_IDLE and preroll:
+                        for prev in preroll:
+                            up_w.write(prev)
+                            self.forwarded_chunks += 1
+                        preroll.clear()
+                    state = STATE_ACTIVE
+                    active_until = now + self.args.hangover_s
+                elif state == STATE_ACTIVE and now >= active_until:
+                    state = STATE_IDLE
 
-        up_task = asyncio.create_task(pump_upstream_to_client())
-        dn_task = asyncio.create_task(pump_client_to_upstream())
-        done, pending = await asyncio.wait(
-            {up_task, dn_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for t in pending:
-            t.cancel()
-        for t in done:
-            _ = t.exception() if not t.cancelled() else None
+                self.gate_state = state
+                if state in (STATE_PRIMING, STATE_ACTIVE):
+                    up_w.write(raw_frame)
+                    await up_w.drain()
+                    self.forwarded_chunks += 1
+                else:
+                    preroll.append(raw_frame)
 
-        for w in (up_w, client_w):
-            try:
-                w.close()
-            except Exception:
-                pass
-        self.gate_state = STATE_IDLE if self.vad else STATE_PASSTHROUGH
-        self._schedule_telemetry(force=True)
-        LOG.info("Wyoming client disconnected: %s", peer)
+                self._schedule_telemetry()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            if up_task is not None:
+                up_task.cancel()
+                try:
+                    await up_task
+                except asyncio.CancelledError:
+                    pass
+            for w in (up_w, client_w):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+            self.gate_state = STATE_NATIVE_MWW if self.mww else (STATE_IDLE if self.vad else STATE_PASSTHROUGH)
+            self._schedule_telemetry(force=True)
+            LOG.info("Wyoming client disconnected: %s", peer)
 
     async def _maintenance_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -662,9 +878,9 @@ class WyomingVADProxyServer:
             except Exception as exc:
                 LOG.debug("MQTT maintenance error: %s", exc)
 
-            if self.vad is None:
+            if self.vad is None and self.mww is None:
                 async with self.vad_lock:
-                    recovered = await asyncio.to_thread(self._try_init_vad_sync)
+                    recovered = await asyncio.to_thread(self._try_init_engine_sync)
                 if recovered:
                     self._schedule_telemetry(force=True)
 
@@ -703,6 +919,9 @@ class WyomingVADProxyServer:
             except asyncio.CancelledError:
                 pass
             async with self.vad_lock:
+                if self.mww is not None:
+                    self.mww.close()  # type: ignore[attr-defined]
+                    self.mww = None
                 if self.vad is not None:
                     self.vad.close()
                     self.vad = None
@@ -711,7 +930,12 @@ class WyomingVADProxyServer:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="MT8183 VP6 Core 0 Audio VAD Wyoming Proxy")
+    p = argparse.ArgumentParser(description="MT8183 VP6 Core 0 microWakeWord + Audio VAD Wyoming Proxy")
+    p.add_argument("--mode", choices=["auto", "mww", "vad-proxy"], default="auto")
+    p.add_argument("--mww-model", default=str(MWW_MODEL_PATH))
+    p.add_argument("--mww-config", default=str(MWW_CONFIG_PATH))
+    p.add_argument("--mww-fe-lib", default=str(MWW_FE_LIB_PATH))
+    p.add_argument("--cooldown-s", type=float, default=1.5)
     p.add_argument("--listen-host", default="127.0.0.1")
     p.add_argument("--listen-port", type=int, default=10401)
     p.add_argument("--upstream-host", default="127.0.0.1")
@@ -740,6 +964,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if proxy.mww is not None:
+            proxy.mww.close()  # type: ignore[attr-defined]
         if proxy.vad is not None:
             proxy.vad.close()
         proxy.mqtt.close()

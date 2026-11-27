@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import json
 import math
 from pathlib import Path
@@ -11,11 +12,13 @@ import socket
 import struct
 import threading
 import time
+from types import SimpleNamespace
 
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
+from vp6_microwakeword import VP6MicroWakeWord
 from vp6_proximity import DEFAULT_VIDEO_DEV, V4L2Cam
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
-from vp6_vad_proxy import VP6AudioVAD
+from vp6_vad_proxy import VP6AudioVAD, WyomingVADProxyServer, _encode_wyoming_frame, _read_wyoming_frame
 
 
 def _synth_pcm(duration_s: float, sample_fn) -> bytes:
@@ -302,8 +305,96 @@ def test_mqtt_lite_reliability() -> None:
         srv.close()
 
 
+def test_microwakeword_core0() -> None:
+    print("=== Testing VP6 Core 0 microWakeWord + Wyoming Native Server ===")
+    models_dir = DEFAULT_MODEL_PATH.parent
+    mww = VP6MicroWakeWord(
+        model_path=models_dir / "alexa.tflite",
+        config_path=models_dir / "alexa.json",
+        core=0,
+    )
+    try:
+        rng = random.Random(123)
+        quiet = _synth_pcm(1.0, lambda t: rng.gauss(0.0, 25.0))
+        res_q = mww.process_pcm(quiet)
+        assert res_q and max(r["avg_prob"] for r in res_q) < 0.25, f"Quiet false trigger: {res_q[-1]}"
+        assert sum(r["detected"] for r in res_q) == 0
+
+        mww.reset()
+        hum = _synth_pcm(1.0, lambda t: 600.0 * math.sin(2.0 * math.pi * 80.0 * t) + rng.gauss(0.0, 15.0))
+        res_h = mww.process_pcm(hum)
+        assert res_h and max(r["avg_prob"] for r in res_h) < 0.25, f"Hum false trigger: {res_h[-1]}"
+        assert sum(r["detected"] for r in res_h) == 0
+        avg_ms = sum(r["vp6_ms"] for r in res_h) / len(res_h)
+        print(f"  [PASS] microWakeWord silence/80Hz hum rejected (max_avg={max(r['avg_prob'] for r in res_h):.4f}, {avg_ms:.2f} ms/chunk)")
+    finally:
+        mww.close()
+
+    async def _run_wyoming_e2e() -> None:
+        args = SimpleNamespace(
+            mode="mww",
+            mww_model=str(models_dir / "alexa.tflite"),
+            mww_config=str(models_dir / "alexa.json"),
+            mww_fe_lib="/opt/mtk-apu/libmicro_frontend.so",
+            cooldown_s=1.5,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=10400,
+            core=0,
+            threshold=0.55,
+            min_rms=90.0,
+            priming_s=1.6,
+            hangover_s=2.5,
+            preroll_chunks=30,
+            mqtt_host="127.0.0.1",
+            mqtt_port=1,  # disconnected fast-fail for isolated unit test
+        )
+        srv_obj = WyomingVADProxyServer(args)
+        assert srv_obj.mode == "native_mww", f"Expected native_mww, got {srv_obj.mode}"
+        srv = await asyncio.start_server(srv_obj.handle_client, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(_encode_wyoming_frame("describe"))
+            await w.drain()
+            frame = await _read_wyoming_frame(r)
+            assert frame is not None
+            hdr, _, data, _ = frame
+            assert hdr.get("type") == "info", hdr
+            info = json.loads(data.decode("utf-8")) if data else hdr.get("data", {})
+            assert info["wake"][0]["models"][0]["name"] == "alexa", info
+
+            w.write(_encode_wyoming_frame("detect", {"names": ["alexa"]}))
+            w.write(_encode_wyoming_frame("audio-start", {"rate": 16000, "width": 2, "channels": 1}))
+            quiet_chunk = bytes(960)
+            hdr_c = json.dumps({"type": "audio-chunk", "version": "1.5.2", "data": {"rate": 16000, "width": 2, "channels": 1}, "payload_length": len(quiet_chunk)}).encode("utf-8") + b"\n" + quiet_chunk
+            for _ in range(30):
+                w.write(hdr_c)
+            w.write(_encode_wyoming_frame("audio-stop"))
+            await w.drain()
+            deadline = time.monotonic() + 3.0
+            while srv_obj.total_chunks < 30 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            w.close()
+            await w.wait_closed()
+            assert srv_obj.total_chunks == 30, f"Expected 30 chunks, got {srv_obj.total_chunks}"
+            assert srv_obj.forwarded_chunks == 0, f"Expected 0 forwarded chunks in native mode, got {srv_obj.forwarded_chunks}"
+        finally:
+            srv_obj.stop_event.set()
+            srv.close()
+            await srv.wait_closed()
+            if srv_obj.mww is not None:
+                srv_obj.mww.close()  # type: ignore[attr-defined]
+            srv_obj.mqtt.close()
+
+    asyncio.run(_run_wyoming_e2e())
+    print("  [PASS] Wyoming native microWakeWord describe/detect/30-chunk session")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_vad_core0()
+    test_microwakeword_core0()
     test_proximity_core1()
     print("ALL DAEMON VP6 TESTS PASSED!")

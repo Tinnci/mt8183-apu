@@ -601,3 +601,44 @@ int mtk_apu_conv2d_i8_bo(mtk_apu_ctx_t *ctx, uint32_t core,
 	}
 	return ret;
 }
+
+uint64_t mtk_apu_bo_da(mtk_apu_bo_t *bo)
+{
+	return bo ? bo->da : 0ULL;
+}
+
+int mtk_apu_exec_graph(mtk_apu_ctx_t *ctx, uint32_t core,
+		       mtk_apu_bo_t *bo_steps, uint32_t num_steps,
+		       mtk_apu_bo_t **data_bos, uint32_t data_bo_count,
+		       uint32_t flags, uint32_t *cycles_out, int timeout_ms)
+{
+	if (!ctx || !bo_steps || num_steps == 0U || !data_bos ||
+	    data_bo_count == 0U || data_bo_count > 15U)
+		return -EINVAL;
+
+	mtk_apu_bo_t *bos[16];
+	bos[0] = bo_steps;
+	for (uint32_t i = 0; i < data_bo_count; i++) {
+		if (!data_bos[i])
+			return -EINVAL;
+		bos[1U + i] = data_bos[i];
+	}
+
+	struct apu_graph_args args = {
+		.num_steps = num_steps,
+		.flags = flags,
+	};
+	struct apu_gemm_i8_reply rep = {0};
+	uint16_t out_sz = sizeof(rep);
+	uint16_t fw_res = 0;
+	int ret = mtk_apu_exec(ctx, core, APU_CMD_EXEC_GRAPH, bos, 1U + data_bo_count,
+			       &args, sizeof(args), &rep, &out_sz, &fw_res,
+			       timeout_ms > 0 ? timeout_ms : 20000);
+	if (ret == 0 && fw_res == 0) {
+		if (cycles_out)
+			*cycles_out = rep.cycles;
+	} else if (ret == 0) {
+		ret = -EIO;
+	}
+	return ret;
+}

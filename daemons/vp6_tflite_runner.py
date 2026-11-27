@@ -8,13 +8,12 @@ per-channel TFLite fixed-point requantization.
 from __future__ import annotations
 
 import array
-from dataclasses import dataclass
+import ctypes
 import math
 from pathlib import Path
 import struct
 import sys
 import time
-from typing import Optional
 
 APU_PATHS = [
     Path(__file__).resolve().parent,
@@ -27,9 +26,16 @@ for _p in APU_PATHS:
 
 from mtk_apu import (
     APU_GEMM_FLAG_PER_CHANNEL,
-    APU_VEC_SOFTMAX,
+    APU_GRAPH_BO_NONE,
+    APU_GRAPH_OP_AVGPOOL_I8,
+    APU_GRAPH_OP_CONV2D_I8,
+    APU_GRAPH_OP_DEPTHWISE_CONV2D_I8,
+    APU_GRAPH_OP_GEMM_I8,
     APUBuffer,
+    ApuAvgpoolI8Args,
     ApuConv2dI8Args,
+    ApuGemmI8Args,
+    ApuGraphStep,
     MTKAPU,
 )
 
@@ -213,31 +219,8 @@ def _parse_tflite(model_bytes: bytes) -> dict[str, object]:
     return {"tensors": tensors, "inputs": in_idx, "outputs": out_idx, "ops": ops}
 
 
-@dataclass
-class _PreparedOp:
-    kind: str  # "gemm", "conv2d", "dwconv2d", "avgpool", "reshape", "softmax"
-    in_slot: int
-    out_slot: int
-    m: int = 0
-    n: int = 0
-    k: int = 0
-    zp_a: int = 0
-    zp_b: int = 0
-    zp_out: int = 0
-    act_min: int = -128
-    act_max: int = 127
-    conv_cfg: Optional[ApuConv2dI8Args] = None
-    bo_flt: Optional[APUBuffer] = None
-    bo_bias: Optional[APUBuffer] = None
-    bo_qparams: Optional[APUBuffer] = None
-    in_h: int = 0
-    in_w: int = 0
-    in_c: int = 0
-    out_scale: float = 1.0
-
-
 class VP6PersonDetector:
-    """Runs MobileNetV1 person_detect.tflite on MT8183 VP6 using persistent BOs."""
+    """Runs MobileNetV1 person_detect.tflite on MT8183 VP6 via single batched EXEC_GRAPH."""
 
     def __init__(self, model_path: Path | str = DEFAULT_MODEL_PATH, core: int = 1) -> None:
         self.core = core
@@ -268,10 +251,20 @@ class VP6PersonDetector:
                 max_act_bytes = max(max_act_bytes, sz)
 
         self.act_bos = [self.apu.alloc_bo(max_act_bytes), self.apu.alloc_bo(max_act_bytes)]
-        self.weight_bos: list[APUBuffer] = []
-        self.steps: list[_PreparedOp] = []
+        # data_bos layout: [0]=weights_bo (VP6 da idx 1), [1]=act0 (idx 2), [2]=act1 (idx 3)
+        weights_blob = bytearray()
+        graph_steps: list[ApuGraphStep] = []
+        self.sm_slot = 0
+        self.sm_zp = 0
+        self.sm_scale = 1.0
 
-        # Map each runtime tensor index to ping-pong slot (0 or 1)
+        def _append_aligned(data: bytes) -> int:
+            while len(weights_blob) & 3:
+                weights_blob.append(0)
+            off = len(weights_blob)
+            weights_blob.extend(data)
+            return off
+
         tensor_slot: dict[int, int] = {self.in_idx: 0}
         for op in ops:
             op_name = str(op["op"])
@@ -327,45 +320,46 @@ class VP6PersonDetector:
                     qparams_i32.append(qm)
                     qparams_i32.append(rs)
 
-                bo_bias = self.apu.alloc_bo(len(bias_bytes))
-                bo_bias.write(bias_bytes)
-                bo_qp = self.apu.alloc_bo(len(qparams_i32) * 4)
-                bo_qp.write(qparams_i32.tobytes())
-                self.weight_bos.extend((bo_bias, bo_qp))
+                bias_off = _append_aligned(bias_bytes)
+                qp_off = _append_aligned(qparams_i32.tobytes())
 
                 if op_name == "CONV_2D" and kh == 1 and kw == 1 and sh == 1 and sw == 1 and pad_top == 0 and pad_left == 0:
-                    # Pointwise 1x1 Conv2D -> transpose [out_c, in_c] to [in_c, out_c] for TCM GEMM_I8
                     raw_w = memoryview(flt_bytes)
                     transposed = bytearray(in_c * out_c)
                     for ic in range(in_c):
                         row_off = ic * out_c
                         for oc in range(out_c):
                             transposed[row_off + oc] = raw_w[oc * in_c + ic]
-                    bo_flt = self.apu.alloc_bo(len(transposed))
-                    bo_flt.write(transposed)
-                    self.weight_bos.append(bo_flt)
-                    self.steps.append(_PreparedOp(
-                        kind="gemm",
-                        in_slot=in_slot,
-                        out_slot=out_slot,
+                    flt_off = _append_aligned(bytes(transposed))
+                    step = ApuGraphStep(
+                        op=APU_GRAPH_OP_GEMM_I8,
+                        a_bo=2 + in_slot,
+                        b_bo=1,
+                        c_bo=2 + out_slot,
+                        bias_bo=1,
+                        qparams_bo=1,
+                        a_off=0,
+                        b_off=flt_off,
+                        c_off=0,
+                        bias_off=bias_off,
+                        qparams_off=qp_off,
+                    )
+                    step.u.gemm = ApuGemmI8Args(
                         m=in_h * in_w,
                         n=out_c,
                         k=in_c,
                         zp_a=in_zp,
                         zp_b=flt_zp,
                         zp_out=out_zp,
-                        act_min=act_min,
-                        act_max=act_max,
-                        bo_flt=bo_flt,
-                        bo_bias=bo_bias,
-                        bo_qparams=bo_qp,
-                        out_scale=out_scale,
-                    ))
+                        mult=act_min,
+                        shift=act_max,
+                        flags=APU_GEMM_FLAG_PER_CHANNEL,
+                        has_bias=1,
+                    )
+                    graph_steps.append(step)
                 else:
-                    # Layer 0 has in_c=1, f_shp=[1,3,3,8], out_c=8 -> standard CONV2D_I8 [8,3,3,1]
                     is_depthwise = (op_name == "DEPTHWISE_CONV_2D") and not (in_c == 1 and out_c > 1)
                     if op_name == "DEPTHWISE_CONV_2D" and in_c == 1 and out_c > 1:
-                        # Convert [1, kh, kw, out_c] -> [out_c, kh, kw, 1]
                         conv_w = bytearray(out_c * kh * kw)
                         kk = kh * kw
                         for oc in range(out_c):
@@ -375,10 +369,21 @@ class VP6PersonDetector:
                     else:
                         flt_payload = flt_bytes
 
-                    bo_flt = self.apu.alloc_bo(len(flt_payload))
-                    bo_flt.write(flt_payload)
-                    self.weight_bos.append(bo_flt)
-                    cfg = ApuConv2dI8Args(
+                    flt_off = _append_aligned(flt_payload)
+                    step = ApuGraphStep(
+                        op=APU_GRAPH_OP_DEPTHWISE_CONV2D_I8 if is_depthwise else APU_GRAPH_OP_CONV2D_I8,
+                        a_bo=2 + in_slot,
+                        b_bo=1,
+                        c_bo=2 + out_slot,
+                        bias_bo=1,
+                        qparams_bo=1,
+                        a_off=0,
+                        b_off=flt_off,
+                        c_off=0,
+                        bias_off=bias_off,
+                        qparams_off=qp_off,
+                    )
+                    step.u.conv = ApuConv2dI8Args(
                         in_h=in_h, in_w=in_w, in_c=in_c,
                         out_h=out_h, out_w=out_w, out_c=out_c,
                         kh=kh, kw=kw, stride_h=sh, stride_w=sw,
@@ -388,45 +393,64 @@ class VP6PersonDetector:
                         flags=APU_GEMM_FLAG_PER_CHANNEL,
                         has_bias=1,
                     )
-                    self.steps.append(_PreparedOp(
-                        kind="dwconv2d" if is_depthwise else "conv2d",
-                        in_slot=in_slot,
-                        out_slot=out_slot,
-                        conv_cfg=cfg,
-                        bo_flt=bo_flt,
-                        bo_bias=bo_bias,
-                        bo_qparams=bo_qp,
-                        out_scale=out_scale,
-                    ))
+                    graph_steps.append(step)
             elif op_name == "AVERAGE_POOL_2D":
                 _, in_h, in_w, in_c = [int(x) for x in in_shp]
+                _, out_h, out_w, _ = [int(x) for x in out_shp]
+                kh, kw = opts["fh"], opts["fw"]
+                sh, sw = opts["stride_h"], opts["stride_w"]
+                if opts["pad"] == 0:
+                    pad_top = max(0, (out_h - 1) * sh + kh - in_h) // 2
+                    pad_left = max(0, (out_w - 1) * sw + kw - in_w) // 2
+                else:
+                    pad_top = 0
+                    pad_left = 0
                 act_min, act_max = _act_bounds(opts["act"], out_scale, out_zp)
-                self.steps.append(_PreparedOp(
-                    kind="avgpool",
-                    in_slot=in_slot,
-                    out_slot=out_slot,
-                    in_h=in_h,
-                    in_w=in_w,
-                    in_c=in_c,
-                    act_min=act_min,
-                    act_max=act_max,
-                ))
+                if in_scale == out_scale and in_zp == out_zp:
+                    qm, rs = 0, 0
+                else:
+                    qm, rs = _quantize_multiplier(in_scale / out_scale)
+                step = ApuGraphStep(
+                    op=APU_GRAPH_OP_AVGPOOL_I8,
+                    a_bo=2 + in_slot,
+                    b_bo=APU_GRAPH_BO_NONE,
+                    c_bo=2 + out_slot,
+                    bias_bo=APU_GRAPH_BO_NONE,
+                    qparams_bo=APU_GRAPH_BO_NONE,
+                )
+                step.u.avgpool = ApuAvgpoolI8Args(
+                    in_h=in_h, in_w=in_w, in_c=in_c,
+                    out_h=out_h, out_w=out_w, kh=kh, kw=kw,
+                    stride_h=sh, stride_w=sw, pad_top=pad_top, pad_left=pad_left,
+                    zp_in=in_zp, zp_out=out_zp, mult=qm, shift=rs,
+                    act_min=act_min, act_max=act_max,
+                )
+                graph_steps.append(step)
             elif op_name == "SOFTMAX":
-                self.steps.append(_PreparedOp(
-                    kind="softmax",
-                    in_slot=in_slot,
-                    out_slot=out_slot,
-                    zp_a=in_zp,
-                    out_scale=in_scale,
-                ))
+                self.sm_slot = out_slot
+                self.sm_zp = in_zp
+                self.sm_scale = in_scale
+
+        self.num_steps = len(graph_steps)
+        step_size = ctypes.sizeof(ApuGraphStep)
+        steps_buf = bytearray(self.num_steps * step_size)
+        for idx, st in enumerate(graph_steps):
+            raw = ctypes.string_at(ctypes.byref(st), step_size)
+            steps_buf[idx * step_size:(idx + 1) * step_size] = raw
+
+        self.weights_bo = self.apu.alloc_bo(max(4, len(weights_blob)))
+        self.weights_bo.write(bytes(weights_blob))
+        self.steps_bo = self.apu.alloc_bo(len(steps_buf))
+        self.steps_bo.write(bytes(steps_buf))
+        self.data_bos = [self.weights_bo, self.act_bos[0], self.act_bos[1]]
 
     def close(self) -> None:
         for bo in self.act_bos:
             bo.close()
-        for bo in self.weight_bos:
-            bo.close()
+        self.weights_bo.close()
+        self.steps_bo.close()
         self.act_bos.clear()
-        self.weight_bos.clear()
+        self.data_bos.clear()
         self.apu.close()
 
     def infer_gray96(self, gray_u8: bytes) -> dict[str, object]:
@@ -436,65 +460,24 @@ class VP6PersonDetector:
         # person_detect.tflite expects uint8 [0..255] bit patterns directly as int8
         self.act_bos[0].write(gray_u8)
 
-        total_cycles = 0
         t0 = time.monotonic()
-        logits_f32: Optional[array.array] = None
-
-        for step in self.steps:
-            bo_in = self.act_bos[step.in_slot]
-            bo_out = self.act_bos[step.out_slot]
-            if step.kind == "gemm":
-                cyc = self.apu.gemm_i8_bo(
-                    bo_in, step.bo_flt, bo_out, step.m, step.n, step.k,
-                    bo_bias=step.bo_bias, bo_qparams=step.bo_qparams,
-                    zp_a=step.zp_a, zp_b=step.zp_b, zp_out=step.zp_out,
-                    mult_or_min=step.act_min, shift_or_max=step.act_max,
-                    flags=APU_GEMM_FLAG_PER_CHANNEL, core=self.core,
-                )
-                total_cycles += cyc
-            elif step.kind in ("conv2d", "dwconv2d"):
-                assert step.conv_cfg is not None
-                cyc = self.apu.conv2d_i8_bo(
-                    bo_in, step.bo_flt, bo_out, step.conv_cfg,
-                    bo_bias=step.bo_bias, bo_qparams=step.bo_qparams,
-                    depthwise=(step.kind == "dwconv2d"), core=self.core,
-                )
-                total_cycles += cyc
-            elif step.kind == "avgpool":
-                spatial = step.in_h * step.in_w
-                raw = bo_in.read(spatial * step.in_c)
-                signed_in = array.array("b")
-                signed_in.frombytes(raw)
-                pooled = array.array("b", [0]) * step.in_c
-                half = spatial // 2
-                for c in range(step.in_c):
-                    acc = 0
-                    idx = c
-                    for _ in range(spatial):
-                        acc += signed_in[idx]
-                        idx += step.in_c
-                    avg = (acc + half) // spatial if acc >= 0 else -((-acc + half) // spatial)
-                    if avg < step.act_min:
-                        avg = step.act_min
-                    elif avg > step.act_max:
-                        avg = step.act_max
-                    pooled[c] = avg
-                bo_out.write(pooled.tobytes())
-            elif step.kind == "softmax":
-                raw = bo_in.read(2)
-                q_arr = array.array("b")
-                q_arr.frombytes(raw)
-                logits_f32 = array.array("f", ((q - step.zp_a) * step.out_scale for q in q_arr))
-
-        assert logits_f32 is not None
-        probs, cyc_sm = self.apu.vec_op_f32(APU_VEC_SOFTMAX, logits_f32, core=self.core)
-        total_cycles += cyc_sm
+        total_cycles = self.apu.exec_graph(
+            self.steps_bo, self.num_steps, self.data_bos, core=self.core,
+        )
+        raw = self.act_bos[self.sm_slot].read(2)
+        q0, q1 = struct.unpack("<bb", raw)
+        l0 = (q0 - self.sm_zp) * self.sm_scale
+        l1 = (q1 - self.sm_zp) * self.sm_scale
+        mx = max(l0, l1)
+        e0 = math.exp(l0 - mx)
+        e1 = math.exp(l1 - mx)
+        inv = 1.0 / (e0 + e1)
         vp6_ms = (time.monotonic() - t0) * 1000.0
 
         return {
-            "not_person_prob": float(probs[0]),
-            "person_prob": float(probs[1]),
-            "logits": [float(logits_f32[0]), float(logits_f32[1])],
+            "not_person_prob": e0 * inv,
+            "person_prob": e1 * inv,
+            "logits": [l0, l1],
             "cycles": total_cycles,
             "vp6_ms": vp6_ms,
         }

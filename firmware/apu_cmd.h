@@ -17,6 +17,7 @@
 #define APU_CMD_CONV2D_I8		0x12U
 #define APU_CMD_DEPTHWISE_CONV2D_I8	0x13U
 #define APU_CMD_VEC_OP_F32		0x14U
+#define APU_CMD_EXEC_GRAPH		0x15U
 
 struct apu_info_reply {
 	uint32_t magic;
@@ -95,6 +96,67 @@ struct apu_conv2d_i8_args {
 struct apu_vec_op_f32_args {
 	uint32_t op;
 	uint32_t count;
+} __attribute__((packed));
+
+/* Batched graph execution (step list stored in bos[0]) */
+#define APU_GRAPH_BO_NONE			0xffU
+
+#define APU_GRAPH_OP_GEMM_I8			1U
+#define APU_GRAPH_OP_CONV2D_I8			2U
+#define APU_GRAPH_OP_DEPTHWISE_CONV2D_I8	3U
+#define APU_GRAPH_OP_AVGPOOL_I8			4U
+#define APU_GRAPH_OP_SHIFT_CONCAT_I8		5U
+
+struct apu_avgpool_i8_args {
+	uint32_t in_h;
+	uint32_t in_w;
+	uint32_t in_c;
+	uint32_t out_h;
+	uint32_t out_w;
+	uint32_t kh;
+	uint32_t kw;
+	uint32_t stride_h;
+	uint32_t stride_w;
+	uint32_t pad_top;
+	uint32_t pad_left;
+	int32_t zp_in;
+	int32_t zp_out;
+	int32_t mult;
+	int32_t shift;
+	int32_t act_min;
+	int32_t act_max;
+} __attribute__((packed));
+
+struct apu_shift_concat_i8_args {
+	uint32_t total_rows;
+	uint32_t new_rows;
+	uint32_t row_bytes;
+} __attribute__((packed));
+
+struct apu_graph_args {
+	uint32_t num_steps;
+	uint32_t flags;
+} __attribute__((packed));
+
+struct apu_graph_step {
+	uint8_t op;
+	uint8_t a_bo;
+	uint8_t b_bo;
+	uint8_t c_bo;
+	uint8_t bias_bo;
+	uint8_t qparams_bo;
+	uint16_t reserved;
+	uint32_t a_off;
+	uint32_t b_off;
+	uint32_t c_off;
+	uint32_t bias_off;
+	uint32_t qparams_off;
+	union {
+		struct apu_gemm_i8_args gemm;
+		struct apu_conv2d_i8_args conv;
+		struct apu_avgpool_i8_args avgpool;
+		struct apu_shift_concat_i8_args shift_concat;
+	} u;
 } __attribute__((packed));
 
 #endif

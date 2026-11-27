@@ -74,6 +74,13 @@ int mtk_apu_vec_op_f32(mtk_apu_ctx_t *ctx, uint32_t core, uint32_t op,
 		       const float *a, const float *b, float *c, uint32_t count,
 		       uint32_t *cycles_out);
 
+uint64_t mtk_apu_bo_da(mtk_apu_bo_t *bo);
+
+int mtk_apu_exec_graph(mtk_apu_ctx_t *ctx, uint32_t core,
+		       mtk_apu_bo_t *bo_steps, uint32_t num_steps,
+		       mtk_apu_bo_t **data_bos, uint32_t data_bo_count,
+		       uint32_t flags, uint32_t *cycles_out, int timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif
