@@ -3,11 +3,12 @@ Description=Start MT8183 Dual-Core VP6 APU Remoteprocs
 After=systemd-udev-settle.service local-fs.target
 Wants=systemd-udev-settle.service
 Before=user@10000.service multi-user.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=45
+TimeoutStartSec=60
 ExecStart=/usr/local/sbin/mtk-apu-ctl start
 ExecStop=/usr/local/sbin/mtk-apu-ctl stop
 

@@ -30,10 +30,23 @@ do_start() {
 	[ -n "$r0" ] && [ -n "$r1" ] || { echo "Timed out waiting for APU remoteproc nodes" >&2; exit 1; }
 
 	for r in "$r0" "$r1"; do
-		st=$(cat "$r/state")
-		if [ "$st" = "offline" ]; then
-			echo start > "$r/state"
-		fi
+		attempt=0
+		while [ "$attempt" -lt 3 ]; do
+			st=$(cat "$r/state")
+			if [ "$st" = "running" ]; then
+				break
+			fi
+			if [ "$st" = "offline" ]; then
+				echo start > "$r/state" || true
+			fi
+			st=$(cat "$r/state")
+			if [ "$st" = "running" ]; then
+				break
+			fi
+			attempt=$((attempt + 1))
+			echo "APU $r not running yet (state=$st); retry $attempt/3" >&2
+			sleep 2
+		done
 		st=$(cat "$r/state")
 		if [ "$st" != "running" ]; then
 			echo "APU $r failed to start (state=$st)" >&2
