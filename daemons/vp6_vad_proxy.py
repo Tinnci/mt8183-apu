@@ -301,6 +301,18 @@ def _encode_wyoming_frame(ev_type: str, data: Optional[dict] = None) -> bytes:
     return json.dumps(hdr, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
+def _pcm16_rms(payload: bytes) -> float:
+    """Compute RMS amplitude for little-endian 16-bit signed mono PCM."""
+    n = len(payload) >> 1
+    if n <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(payload[: n << 1])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return math.sqrt(sum(s * s for s in samples) / n)
+
+
 class WyomingVADProxyServer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -311,6 +323,8 @@ class WyomingVADProxyServer:
         self._last_vad_err_log = 0.0
         self._vad_was_lost = False
         self.stop_event = asyncio.Event()
+        self._client_writers: set[asyncio.StreamWriter] = set()
+        self._client_tasks: set[asyncio.Task[None]] = set()
         self._mqtt_publish_lock = asyncio.Lock()
         self._mqtt_task_busy = False
 
@@ -554,6 +568,10 @@ class WyomingVADProxyServer:
     ) -> None:
         peer = client_w.get_extra_info("peername")
         LOG.info("Wyoming client connected: %s (mode=%s)", peer, self.mode)
+        self._client_writers.add(client_w)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._client_tasks.add(cur_task)
         up_r: Optional[asyncio.StreamReader] = None
         up_w: Optional[asyncio.StreamWriter] = None
         up_task: Optional[asyncio.Task[None]] = None
@@ -697,9 +715,12 @@ class WyomingVADProxyServer:
                     continue
 
                 if ev_type != "audio-chunk":
-                    if up_w is not None:
-                        up_w.write(raw_frame)
-                        await up_w.drain()
+                    if up_w is None:
+                        if not await ensure_upstream():
+                            break
+                    assert up_w is not None
+                    up_w.write(raw_frame)
+                    await up_w.drain()
                     continue
 
                 # Handle audio-chunk
@@ -708,6 +729,7 @@ class WyomingVADProxyServer:
 
                 # Native VP6 Core 0 microWakeWord path
                 if streaming_native and self.mww is not None and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
+                    self.last_rms = _pcm16_rms(payload)
                     try:
                         async with self.vad_lock:
                             cur_mww = self.mww
@@ -845,9 +867,12 @@ class WyomingVADProxyServer:
                     preroll.append(raw_frame)
 
                 self._schedule_telemetry()
-        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
+            self._client_writers.discard(client_w)
+            if cur_task is not None:
+                self._client_tasks.discard(cur_task)
             if up_task is not None:
                 up_task.cancel()
                 try:
@@ -861,7 +886,8 @@ class WyomingVADProxyServer:
                     except Exception:
                         pass
             self.gate_state = STATE_NATIVE_MWW if self.mww else (STATE_IDLE if self.vad else STATE_PASSTHROUGH)
-            self._schedule_telemetry(force=True)
+            if not self.stop_event.is_set():
+                self._schedule_telemetry(force=True)
             LOG.info("Wyoming client disconnected: %s", peer)
 
     async def _maintenance_loop(self) -> None:
@@ -909,10 +935,24 @@ class WyomingVADProxyServer:
             self.args.hangover_s,
         )
         try:
-            async with server:
-                await self.stop_event.wait()
+            await self.stop_event.wait()
         finally:
             LOG.info("Shutting down VP6 VAD proxy cleanly")
+            server.close()
+            for w in list(self._client_writers):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            tasks = [t for t in list(self._client_tasks) if not t.done()]
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
             maint_task.cancel()
             try:
                 await maint_task

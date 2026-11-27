@@ -367,19 +367,31 @@ def test_microwakeword_core0() -> None:
 
             w.write(_encode_wyoming_frame("detect", {"names": ["alexa"]}))
             w.write(_encode_wyoming_frame("audio-start", {"rate": 16000, "width": 2, "channels": 1}))
-            quiet_chunk = bytes(960)
-            hdr_c = json.dumps({"type": "audio-chunk", "version": "1.5.2", "data": {"rate": 16000, "width": 2, "channels": 1}, "payload_length": len(quiet_chunk)}).encode("utf-8") + b"\n" + quiet_chunk
+            tone_chunk = _synth_pcm(0.03, lambda t: 500.0 * math.sin(2.0 * math.pi * 180.0 * t))
+            hdr_c = json.dumps({"type": "audio-chunk", "version": "1.5.2", "data": {"rate": 16000, "width": 2, "channels": 1}, "payload_length": len(tone_chunk)}).encode("utf-8") + b"\n" + tone_chunk
             for _ in range(30):
                 w.write(hdr_c)
-            w.write(_encode_wyoming_frame("audio-stop"))
             await w.drain()
             deadline = time.monotonic() + 3.0
             while srv_obj.total_chunks < 30 and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
-            w.close()
-            await w.wait_closed()
             assert srv_obj.total_chunks == 30, f"Expected 30 chunks, got {srv_obj.total_chunks}"
             assert srv_obj.forwarded_chunks == 0, f"Expected 0 forwarded chunks in native mode, got {srv_obj.forwarded_chunks}"
+            assert srv_obj.last_rms > 250.0, f"Expected live RMS > 250 in native_mww, got {srv_obj.last_rms}"
+
+            # Verify fast clean shutdown while client connection is still open
+            t_stop = time.monotonic()
+            srv_obj.stop_event.set()
+            for cw in list(srv_obj._client_writers):
+                cw.close()
+            for ct in list(srv_obj._client_tasks):
+                ct.cancel()
+            if srv_obj._client_tasks:
+                await asyncio.gather(*list(srv_obj._client_tasks), return_exceptions=True)
+            stop_elapsed = time.monotonic() - t_stop
+            assert stop_elapsed < 1.0, f"Shutdown took too long: {stop_elapsed:.2f}s"
+            w.close()
+            await w.wait_closed()
         finally:
             srv_obj.stop_event.set()
             srv.close()
@@ -388,8 +400,71 @@ def test_microwakeword_core0() -> None:
                 srv_obj.mww.close()  # type: ignore[attr-defined]
             srv_obj.mqtt.close()
 
+    async def _run_vad_proxy_describe_e2e() -> None:
+        seen_describe = False
+
+        async def mock_upstream(ur: asyncio.StreamReader, uw: asyncio.StreamWriter) -> None:
+            nonlocal seen_describe
+            try:
+                frame = await _read_wyoming_frame(ur)
+                if frame and frame[0].get("type") == "describe":
+                    seen_describe = True
+                    uw.write(_encode_wyoming_frame("info", {"wake": [{"name": "mock-oww", "installed": True}]}))
+                    await uw.drain()
+            finally:
+                uw.close()
+
+        up_srv = await asyncio.start_server(mock_upstream, "127.0.0.1", 0)
+        up_port = up_srv.sockets[0].getsockname()[1]
+        args = SimpleNamespace(
+            mode="vad-proxy",
+            mww_model=str(models_dir / "alexa.tflite"),
+            mww_config=str(models_dir / "alexa.json"),
+            mww_fe_lib="/opt/mtk-apu/libmicro_frontend.so",
+            cooldown_s=1.5,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            core=0,
+            threshold=0.55,
+            min_rms=90.0,
+            priming_s=1.6,
+            hangover_s=2.5,
+            preroll_chunks=30,
+            mqtt_host="127.0.0.1",
+            mqtt_port=1,
+        )
+        srv_obj = WyomingVADProxyServer(args)
+        assert srv_obj.mode == "vad_proxy", f"Expected vad_proxy, got {srv_obj.mode}"
+        srv = await asyncio.start_server(srv_obj.handle_client, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(_encode_wyoming_frame("describe"))
+            await w.drain()
+            frame = await asyncio.wait_for(_read_wyoming_frame(r), timeout=2.0)
+            assert frame is not None and seen_describe
+            hdr, _, data, _ = frame
+            assert hdr.get("type") == "info"
+            info = json.loads(data.decode("utf-8")) if data else hdr.get("data", {})
+            assert info["wake"][0]["name"] == "mock-oww", info
+            w.close()
+            await w.wait_closed()
+        finally:
+            srv_obj.stop_event.set()
+            srv.close()
+            await srv.wait_closed()
+            up_srv.close()
+            await up_srv.wait_closed()
+            if srv_obj.vad is not None:
+                srv_obj.vad.close()
+            srv_obj.mqtt.close()
+
     asyncio.run(_run_wyoming_e2e())
-    print("  [PASS] Wyoming native microWakeWord describe/detect/30-chunk session")
+    print("  [PASS] Wyoming native microWakeWord describe/detect/30-chunk/RMS/clean-stop session")
+    asyncio.run(_run_vad_proxy_describe_e2e())
+    print("  [PASS] Wyoming vad-proxy describe forwarding in failover/proxy mode")
 
 
 if __name__ == "__main__":
