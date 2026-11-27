@@ -40,6 +40,38 @@ do_start() {
 			exit 1
 		fi
 	done
+
+	wait_ready
+}
+
+wait_ready() {
+	render_ready=0
+	i=0
+	while [ "$i" -lt 40 ]; do
+		for d in /sys/class/drm/renderD*/device/driver; do
+			[ -L "$d" ] || continue
+			case "$(readlink "$d")" in
+				*apu*|*mtk_apu*)
+					render_ready=1
+					break
+					;;
+			esac
+		done
+		if [ "$render_ready" = "1" ] || [ -c /dev/dri/renderD129 ]; then
+			break
+		fi
+		sleep 0.25
+		i=$((i + 1))
+	done
+
+	j=0
+	while [ "$j" -lt 20 ]; do
+		if ls /sys/bus/rpmsg/devices/*apu* >/dev/null 2>&1; then
+			break
+		fi
+		sleep 0.25
+		j=$((j + 1))
+	done
 }
 
 do_stop() {

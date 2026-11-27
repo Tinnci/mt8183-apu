@@ -15,6 +15,7 @@ import glob
 import logging
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ LOG = logging.getLogger("vp6-proximity")
 
 DEFAULT_CAMERA = "/base/soc/i2c@11008000/sensor-sub@3d"
 CLASSES = ("empty", "far", "near")
+AVAIL_TOPIC = "kukui/vp6_npu/proximity/availability"
 
 
 def _build_proximity_weights() -> dict[str, object]:
@@ -460,34 +462,22 @@ class DisplayStandbyBridge:
 
 
 def run_daemon(args: argparse.Namespace) -> None:
-    cnn = VP6ProximityCNN(core=args.core)
-    mqtt = MQTTLiteClient(args.mqtt_host, args.mqtt_port, client_id="kukui-vp6-proximity")
-    display = DisplayStandbyBridge(enabled=not args.no_display_control)
+    stop_requested = False
 
-    publish_ha_discovery(
-        mqtt,
-        "binary_sensor",
-        "kukui_vp6_presence",
-        {
-            "name": "Kukui VP6 Visual Presence",
-            "state_topic": "kukui/vp6_npu/proximity/presence",
-            "device_class": "occupancy",
-            "payload_on": "ON",
-            "payload_off": "OFF",
-            "icon": "mdi:account-eye",
-        },
-    )
-    publish_ha_discovery(
-        mqtt,
-        "sensor",
-        "kukui_vp6_proximity",
-        {
-            "name": "Kukui VP6 Proximity",
-            "state_topic": "kukui/vp6_npu/proximity/state",
-            "json_attributes_topic": "kukui/vp6_npu/proximity/attrs",
-            "icon": "mdi:radar",
-        },
-    )
+    def _on_signal(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    def _sleep_interruptible(seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not stop_requested:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.25, rem))
 
     near_streak = 0
     far_streak = 0
@@ -496,8 +486,66 @@ def run_daemon(args: argparse.Namespace) -> None:
     presence_on = False
     stable_state = "empty"
     last_pub_ts = 0.0
-    last_pub_state = None
-    last_pub_presence = None
+    last_pub_state: Optional[str] = None
+    last_pub_presence: Optional[str] = None
+    last_pub_attrs: Optional[dict[str, object]] = None
+
+    def _on_mqtt_connect(client: MQTTLiteClient) -> None:
+        publish_ha_discovery(
+            client,
+            "binary_sensor",
+            "kukui_vp6_presence",
+            {
+                "name": "Kukui VP6 Visual Presence",
+                "state_topic": "kukui/vp6_npu/proximity/presence",
+                "availability_topic": AVAIL_TOPIC,
+                "payload_available": "online",
+                "payload_not_available": "offline",
+                "device_class": "occupancy",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "icon": "mdi:account-eye",
+            },
+        )
+        publish_ha_discovery(
+            client,
+            "sensor",
+            "kukui_vp6_proximity",
+            {
+                "name": "Kukui VP6 Proximity",
+                "state_topic": "kukui/vp6_npu/proximity/state",
+                "json_attributes_topic": "kukui/vp6_npu/proximity/attrs",
+                "availability_topic": AVAIL_TOPIC,
+                "payload_available": "online",
+                "payload_not_available": "offline",
+                "icon": "mdi:radar",
+            },
+        )
+        client.publish(AVAIL_TOPIC, "online", retain=True)
+        if last_pub_presence is not None and last_pub_state is not None:
+            client.publish("kukui/vp6_npu/proximity/presence", last_pub_presence, retain=True)
+            client.publish("kukui/vp6_npu/proximity/state", last_pub_state, retain=True)
+            if last_pub_attrs is not None:
+                client.publish("kukui/vp6_npu/proximity/attrs", last_pub_attrs, retain=True)
+        LOG.info("MQTT connected: published HA discovery and availability=online")
+
+    mqtt = MQTTLiteClient(
+        args.mqtt_host,
+        args.mqtt_port,
+        client_id="kukui-vp6-proximity",
+        keepalive=30,
+        will_topic=AVAIL_TOPIC,
+        will_payload="offline",
+        will_retain=True,
+        on_connect=_on_mqtt_connect,
+    )
+    mqtt.ensure_connected()
+    display = DisplayStandbyBridge(enabled=not args.no_display_control)
+
+    cnn: Optional[VP6ProximityCNN] = None
+    vp6_was_lost = False
+    last_vp6_err_log = 0.0
+    cam_fail_streak = 0
 
     LOG.info(
         "Started VP6 Core %d proximity daemon on %s (display_control=%s)",
@@ -505,17 +553,50 @@ def run_daemon(args: argparse.Namespace) -> None:
     )
 
     try:
-        while True:
+        while not stop_requested:
             loop_t0 = time.monotonic()
+            mqtt.maybe_keepalive()
+
+            if cnn is None:
+                try:
+                    cnn = VP6ProximityCNN(core=args.core)
+                    if vp6_was_lost:
+                        LOG.info("Recovered VP6 Core %d proximity CNN", args.core)
+                    else:
+                        LOG.info("VP6 Core %d proximity CNN ready", args.core)
+                    vp6_was_lost = False
+                except (OSError, RuntimeError) as exc:
+                    vp6_was_lost = True
+                    now_err = time.monotonic()
+                    if (now_err - last_vp6_err_log) >= 30.0:
+                        last_vp6_err_log = now_err
+                        LOG.warning("VP6 Core %d unavailable (%s); retrying in 3s", args.core, exc)
+                    _sleep_interruptible(3.0)
+                    continue
+
             raw = capture_ov02a10_64x48(args.camera)
             if raw is None:
-                mqtt.maybe_keepalive()
-                time.sleep(3.0)
+                cam_fail_streak += 1
+                if cam_fail_streak == 5 or (cam_fail_streak > 5 and cam_fail_streak % 20 == 0):
+                    LOG.warning("Camera capture failed (%d consecutive attempts)", cam_fail_streak)
+                _sleep_interruptible(3.0)
                 continue
+            if cam_fail_streak >= 5:
+                LOG.info("Camera capture recovered after %d failures", cam_fail_streak)
+            cam_fail_streak = 0
 
             luma = cnn.rgb64x48_to_luma32x32(raw, rotate_180=True)
             tensor, stats = cnn.build_tensor(luma)
-            res = cnn.infer_tensor(tensor)
+            try:
+                res = cnn.infer_tensor(tensor)
+            except (OSError, RuntimeError) as exc:
+                LOG.warning("VP6 Core %d inference error (%s); releasing handle for recovery", args.core, exc)
+                cnn.close()
+                cnn = None
+                vp6_was_lost = True
+                last_vp6_err_log = time.monotonic()
+                _sleep_interruptible(2.0)
+                continue
 
             label = str(res["label"])
             probs = res["probs"]
@@ -569,6 +650,18 @@ def run_daemon(args: argparse.Namespace) -> None:
 
             fps = round(1.0 / interval, 2)
             pres_str = "ON" if presence_on else "OFF"
+            attrs: dict[str, object] = {
+                "empty_prob": round(probs[0], 3),
+                "far_prob": round(probs[1], 3),
+                "near_prob": round(probs[2], 3),
+                "mean_luma": round(mean_luma, 1),
+                "fg_energy": round(stats["fg_energy"], 2),
+                "center_fg": round(stats["center_fg"], 2),
+                "motion": round(stats["motion"], 2),
+                "vp6_cycles": res["cycles"],
+                "vp6_ms": round(float(res["vp6_ms"]), 2),
+                "fps": fps,
+            }
             if (
                 stable_state != last_pub_state
                 or pres_str != last_pub_presence
@@ -576,36 +669,22 @@ def run_daemon(args: argparse.Namespace) -> None:
             ):
                 last_pub_state = stable_state
                 last_pub_presence = pres_str
+                last_pub_attrs = attrs
                 last_pub_ts = now
                 mqtt.publish("kukui/vp6_npu/proximity/presence", pres_str, retain=True)
                 mqtt.publish("kukui/vp6_npu/proximity/state", stable_state, retain=True)
-                mqtt.publish(
-                    "kukui/vp6_npu/proximity/attrs",
-                    {
-                        "empty_prob": round(probs[0], 3),
-                        "far_prob": round(probs[1], 3),
-                        "near_prob": round(probs[2], 3),
-                        "mean_luma": round(mean_luma, 1),
-                        "fg_energy": round(stats["fg_energy"], 2),
-                        "center_fg": round(stats["center_fg"], 2),
-                        "motion": round(stats["motion"], 2),
-                        "vp6_cycles": res["cycles"],
-                        "vp6_ms": round(float(res["vp6_ms"]), 2),
-                        "fps": fps,
-                    },
-                    retain=True,
-                )
-            else:
-                mqtt.maybe_keepalive()
+                mqtt.publish("kukui/vp6_npu/proximity/attrs", attrs, retain=True)
 
             elapsed = time.monotonic() - loop_t0
             sleep_for = max(0.05, interval - elapsed)
-            time.sleep(sleep_for)
+            _sleep_interruptible(sleep_for)
     except KeyboardInterrupt:
         pass
     finally:
-        cnn.close()
-        mqtt.close()
+        LOG.info("Shutting down VP6 proximity daemon cleanly")
+        if cnn is not None:
+            cnn.close()
+        mqtt.disconnect(publish_will=True)
 
 
 def parse_args() -> argparse.Namespace:

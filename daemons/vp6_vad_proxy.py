@@ -15,9 +15,8 @@ from collections import deque
 import json
 import logging
 import math
-import os
 from pathlib import Path
-import struct
+import signal
 import sys
 import time
 from typing import Optional
@@ -48,6 +47,8 @@ STATE_IDLE = "idle"
 STATE_PRIMING = "priming"
 STATE_ACTIVE = "active"
 STATE_PASSTHROUGH = "passthrough"
+
+AVAIL_TOPIC = "kukui/vp6_npu/vad/availability"
 
 
 def _build_hann_dft_weights() -> array.array:
@@ -281,34 +282,81 @@ class WyomingVADProxyServer:
         self.args = args
         self.vad_lock = asyncio.Lock()
         self.vad: Optional[VP6AudioVAD] = None
-        try:
-            self.vad = VP6AudioVAD(core=args.core)
-            LOG.info("Initialized VP6 Core %d Audio VAD", args.core)
-        except Exception as exc:
-            LOG.warning("VP6 Core %d unavailable (%s) -> fail-open passthrough mode", args.core, exc)
+        self._last_vad_err_log = 0.0
+        self._vad_was_lost = False
+        self.stop_event = asyncio.Event()
+        self._mqtt_publish_lock = asyncio.Lock()
+        self._mqtt_task_busy = False
 
-        self.mqtt = MQTTLiteClient(args.mqtt_host, args.mqtt_port, client_id="kukui-vp6-vad")
-        self._publish_discovery()
-
-        # Live telemetry counters
+        # Live telemetry counters (initialized before MQTT so on_connect can read them)
         self.total_chunks = 0
         self.forwarded_chunks = 0
         self.last_score = 0.0
         self.last_rms = 0.0
         self.last_cycles = 0
         self.last_vp6_ms = 0.0
-        self.gate_state = STATE_IDLE if self.vad else STATE_PASSTHROUGH
+        self.gate_state = STATE_PASSTHROUGH
         self.last_mqtt_pub = 0.0
-        self.last_published_voice = None
+        self.last_published_voice: Optional[str] = None
 
-    def _publish_discovery(self) -> None:
+        self._try_init_vad_sync()
+
+        self.mqtt = MQTTLiteClient(
+            args.mqtt_host,
+            args.mqtt_port,
+            client_id="kukui-vp6-vad",
+            keepalive=30,
+            will_topic=AVAIL_TOPIC,
+            will_payload="offline",
+            will_retain=True,
+            on_connect=self._on_mqtt_connect,
+        )
+
+    def _try_init_vad_sync(self) -> bool:
+        if self.vad is not None:
+            return True
+        try:
+            self.vad = VP6AudioVAD(core=self.args.core)
+            if self._vad_was_lost:
+                LOG.info("Recovered VP6 Core %d Audio VAD", self.args.core)
+            else:
+                LOG.info("Initialized VP6 Core %d Audio VAD", self.args.core)
+            self._vad_was_lost = False
+            if self.gate_state == STATE_PASSTHROUGH:
+                self.gate_state = STATE_IDLE
+            return True
+        except Exception as exc:
+            self._vad_was_lost = True
+            now = time.monotonic()
+            if (now - self._last_vad_err_log) >= 30.0:
+                self._last_vad_err_log = now
+                LOG.warning("VP6 Core %d unavailable (%s) -> fail-open passthrough mode", self.args.core, exc)
+            return False
+
+    def _drop_vad_sync(self, reason: str) -> None:
+        if self.vad is not None:
+            try:
+                self.vad.close()
+            except Exception:
+                pass
+            self.vad = None
+        self._vad_was_lost = True
+        self.gate_state = STATE_PASSTHROUGH
+        self._last_vad_err_log = time.monotonic()
+        LOG.warning("VP6 Core %d VAD error (%s) -> fail-open passthrough mode", self.args.core, reason)
+
+    def _publish_discovery(self, client: Optional[MQTTLiteClient] = None) -> None:
+        c = client or self.mqtt
         publish_ha_discovery(
-            self.mqtt,
+            c,
             "binary_sensor",
             "kukui_vp6_voice_activity",
             {
                 "name": "Kukui VP6 Voice Activity",
                 "state_topic": "kukui/vp6_npu/vad/voice",
+                "availability_topic": AVAIL_TOPIC,
+                "payload_available": "online",
+                "payload_not_available": "offline",
                 "device_class": "sound",
                 "payload_on": "ON",
                 "payload_off": "OFF",
@@ -316,41 +364,71 @@ class WyomingVADProxyServer:
             },
         )
         publish_ha_discovery(
-            self.mqtt,
+            c,
             "sensor",
             "kukui_vp6_vad_gate",
             {
                 "name": "Kukui VP6 VAD Gate",
                 "state_topic": "kukui/vp6_npu/vad/state",
                 "json_attributes_topic": "kukui/vp6_npu/vad/attrs",
+                "availability_topic": AVAIL_TOPIC,
+                "payload_available": "online",
+                "payload_not_available": "offline",
                 "icon": "mdi:gate",
             },
         )
 
-    def _publish_telemetry(self, force: bool = False) -> None:
+    def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int]]:
+        voice_on = "ON" if self.gate_state == STATE_ACTIVE else "OFF"
+        fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
+        attrs: dict[str, float | int] = {
+            "forwarded_pct": fwd_pct,
+            "speech_score": round(self.last_score, 3),
+            "rms": round(self.last_rms, 1),
+            "vp6_cycles": self.last_cycles,
+            "vp6_ms": round(self.last_vp6_ms, 2),
+            "total_chunks": self.total_chunks,
+            "forwarded_chunks": self.forwarded_chunks,
+        }
+        return voice_on, self.gate_state, attrs
+
+    def _publish_snapshot_sync(
+        self, client: MQTTLiteClient, voice_on: str, gate_state: str, attrs: dict[str, float | int]
+    ) -> None:
+        client.publish("kukui/vp6_npu/vad/voice", voice_on, retain=True)
+        client.publish("kukui/vp6_npu/vad/state", gate_state, retain=True)
+        client.publish("kukui/vp6_npu/vad/attrs", attrs, retain=True)
+
+    def _on_mqtt_connect(self, client: MQTTLiteClient) -> None:
+        self._publish_discovery(client)
+        client.publish(AVAIL_TOPIC, "online", retain=True)
+        voice_on, gate_state, attrs = self._snapshot_telemetry()
+        self._publish_snapshot_sync(client, voice_on, gate_state, attrs)
+        LOG.info("MQTT connected: published HA discovery and availability=online")
+
+    async def _send_telemetry_async(
+        self, voice_on: str, gate_state: str, attrs: dict[str, float | int]
+    ) -> None:
+        try:
+            async with self._mqtt_publish_lock:
+                await asyncio.to_thread(self._publish_snapshot_sync, self.mqtt, voice_on, gate_state, attrs)
+        except Exception as exc:
+            LOG.debug("MQTT telemetry publish error: %s", exc)
+        finally:
+            self._mqtt_task_busy = False
+
+    def _schedule_telemetry(self, force: bool = False) -> None:
         now = time.monotonic()
         voice_on = "ON" if self.gate_state == STATE_ACTIVE else "OFF"
         if not force and voice_on == self.last_published_voice and (now - self.last_mqtt_pub) < 5.0:
-            self.mqtt.maybe_keepalive()
+            return
+        if self._mqtt_task_busy and not force:
             return
         self.last_published_voice = voice_on
         self.last_mqtt_pub = now
-        fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
-        self.mqtt.publish("kukui/vp6_npu/vad/voice", voice_on, retain=True)
-        self.mqtt.publish("kukui/vp6_npu/vad/state", self.gate_state, retain=True)
-        self.mqtt.publish(
-            "kukui/vp6_npu/vad/attrs",
-            {
-                "forwarded_pct": fwd_pct,
-                "speech_score": round(self.last_score, 3),
-                "rms": round(self.last_rms, 1),
-                "vp6_cycles": self.last_cycles,
-                "vp6_ms": round(self.last_vp6_ms, 2),
-                "total_chunks": self.total_chunks,
-                "forwarded_chunks": self.forwarded_chunks,
-            },
-            retain=True,
-        )
+        self._mqtt_task_busy = True
+        voice_s, gate_s, attrs = self._snapshot_telemetry()
+        asyncio.create_task(self._send_telemetry_async(voice_s, gate_s, attrs))
 
     async def handle_client(
         self, client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter
@@ -360,12 +438,45 @@ class WyomingVADProxyServer:
         up_r: Optional[asyncio.StreamReader] = None
         up_w: Optional[asyncio.StreamWriter] = None
 
-        try:
-            up_r, up_w = await asyncio.open_connection(self.args.upstream_host, self.args.upstream_port)
-        except OSError as exc:
-            LOG.error("Failed connecting to upstream wakeword %s:%d: %s",
-                      self.args.upstream_host, self.args.upstream_port, exc)
+        retry_delays = (0.5, 1.0, 2.0, 2.0, 3.0)
+        last_exc: Optional[OSError] = None
+        for attempt, delay in enumerate(retry_delays):
+            if self.stop_event.is_set() or client_r.at_eof():
+                break
+            try:
+                up_r, up_w = await asyncio.wait_for(
+                    asyncio.open_connection(self.args.upstream_host, self.args.upstream_port),
+                    timeout=3.0,
+                )
+                if attempt > 0:
+                    LOG.info(
+                        "Connected to upstream wakeword %s:%d on attempt %d",
+                        self.args.upstream_host, self.args.upstream_port, attempt + 1,
+                    )
+                break
+            except (OSError, asyncio.TimeoutError) as exc:
+                last_exc = exc  # type: ignore[assignment]
+                if attempt == 0:
+                    LOG.warning(
+                        "Upstream wakeword %s:%d unavailable (%s); retrying with backoff",
+                        self.args.upstream_host, self.args.upstream_port, exc,
+                    )
+                if attempt + 1 < len(retry_delays):
+                    try:
+                        await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+
+        if up_r is None or up_w is None:
+            LOG.error(
+                "Failed connecting to upstream wakeword %s:%d after %d attempts: %s",
+                self.args.upstream_host, self.args.upstream_port, len(retry_delays), last_exc,
+            )
             client_w.close()
+            try:
+                await client_w.wait_closed()
+            except Exception:
+                pass
             return
 
         async def pump_upstream_to_client() -> None:
@@ -418,13 +529,13 @@ class WyomingVADProxyServer:
                                 priming_until = now + self.args.priming_s
                                 active_until = 0.0
                             self.gate_state = state
-                            self._publish_telemetry(force=True)
+                            self._schedule_telemetry(force=True)
                         elif ev_type == "audio-stop":
                             pcm_accum.clear()
                             preroll.clear()
                             state = STATE_PASSTHROUGH if self.vad is None else STATE_IDLE
                             self.gate_state = state
-                            self._publish_telemetry(force=True)
+                            self._schedule_telemetry(force=True)
 
                         up_w.write(raw_frame)
                         await up_w.drain()
@@ -433,28 +544,48 @@ class WyomingVADProxyServer:
                     # Handle audio-chunk
                     self.total_chunks += 1
                     now = time.monotonic()
+                    vad = self.vad
 
                     # Fail-open or non-16kHz-mono -> direct forward
-                    if self.vad is None or stream_rate != 16000 or stream_width != 2 or stream_channels != 1:
+                    if vad is None or stream_rate != 16000 or stream_width != 2 or stream_channels != 1:
+                        prev_gate = self.gate_state
+                        state = STATE_PASSTHROUGH
                         self.gate_state = STATE_PASSTHROUGH
                         self.forwarded_chunks += 1
                         up_w.write(raw_frame)
                         await up_w.drain()
+                        self._schedule_telemetry(force=(prev_gate != STATE_PASSTHROUGH))
                         continue
 
-                    if state == STATE_PRIMING and now >= priming_until:
+                    if state == STATE_PASSTHROUGH:
+                        # VP6 Core 0 recovered mid-stream: smoothly re-engage with priming
+                        state = STATE_PRIMING
+                        priming_until = now + self.args.priming_s
+                        active_until = 0.0
+                        pcm_accum.clear()
+                        preroll.clear()
+                        self.gate_state = state
+                        LOG.info("VP6 Core %d recovered mid-stream -> re-engaging VAD", self.args.core)
+                        self._schedule_telemetry(force=True)
+                    elif state == STATE_PRIMING and now >= priming_until:
                         state = STATE_IDLE
 
                     pcm_accum.extend(payload)
                     win_bytes = VP6AudioVAD.WINDOW_SAMPLES * 2
+                    if len(pcm_accum) > win_bytes * 4:
+                        del pcm_accum[:-win_bytes]
+
                     vad_triggered = False
                     if len(pcm_accum) >= win_bytes:
-                        # Take most recent 160 ms window
+                        # Take 160 ms window
                         window = bytes(pcm_accum[:win_bytes])
                         del pcm_accum[:win_bytes]
                         try:
                             async with self.vad_lock:
-                                res = await asyncio.to_thread(self.vad.evaluate, window)
+                                cur_vad = self.vad
+                                if cur_vad is None:
+                                    raise RuntimeError("VP6 VAD unavailable")
+                                res = await asyncio.to_thread(cur_vad.evaluate, window)
                             self.last_score = float(res["score"])
                             self.last_rms = float(res["rms"])
                             self.last_cycles = int(res["cycles"])
@@ -462,11 +593,15 @@ class WyomingVADProxyServer:
                             if self.last_score >= self.args.threshold and self.last_rms >= self.args.min_rms:
                                 vad_triggered = True
                         except Exception as exc:
-                            LOG.warning("VP6 VAD eval error (%s) -> fail-open passthrough", exc)
-                            self.gate_state = STATE_PASSTHROUGH
+                            async with self.vad_lock:
+                                await asyncio.to_thread(self._drop_vad_sync, str(exc))
+                            state = STATE_PASSTHROUGH
+                            pcm_accum.clear()
+                            preroll.clear()
                             self.forwarded_chunks += 1
                             up_w.write(raw_frame)
                             await up_w.drain()
+                            self._schedule_telemetry(force=True)
                             continue
 
                     if vad_triggered:
@@ -490,7 +625,7 @@ class WyomingVADProxyServer:
                     else:
                         preroll.append(raw_frame)
 
-                    self._publish_telemetry()
+                    self._schedule_telemetry()
             except (asyncio.IncompleteReadError, ConnectionError, OSError):
                 pass
 
@@ -510,10 +645,40 @@ class WyomingVADProxyServer:
             except Exception:
                 pass
         self.gate_state = STATE_IDLE if self.vad else STATE_PASSTHROUGH
-        self._publish_telemetry(force=True)
+        self._schedule_telemetry(force=True)
         LOG.info("Wyoming client disconnected: %s", peer)
 
+    async def _maintenance_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                async with self._mqtt_publish_lock:
+                    await asyncio.to_thread(self.mqtt.maybe_keepalive)
+            except Exception as exc:
+                LOG.debug("MQTT maintenance error: %s", exc)
+
+            if self.vad is None:
+                async with self.vad_lock:
+                    recovered = await asyncio.to_thread(self._try_init_vad_sync)
+                if recovered:
+                    self._schedule_telemetry(force=True)
+
     async def serve(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self.stop_event.set)
+            except NotImplementedError:
+                pass
+
+        await asyncio.to_thread(self.mqtt.ensure_connected)
+        maint_task = asyncio.create_task(self._maintenance_loop())
+
         server = await asyncio.start_server(
             self.handle_client, self.args.listen_host, self.args.listen_port
         )
@@ -527,8 +692,22 @@ class WyomingVADProxyServer:
             self.args.min_rms,
             self.args.hangover_s,
         )
-        async with server:
-            await server.serve_forever()
+        try:
+            async with server:
+                await self.stop_event.wait()
+        finally:
+            LOG.info("Shutting down VP6 VAD proxy cleanly")
+            maint_task.cancel()
+            try:
+                await maint_task
+            except asyncio.CancelledError:
+                pass
+            async with self.vad_lock:
+                if self.vad is not None:
+                    self.vad.close()
+                    self.vad = None
+            async with self._mqtt_publish_lock:
+                await asyncio.to_thread(self.mqtt.disconnect, True)
 
 
 def parse_args() -> argparse.Namespace:
