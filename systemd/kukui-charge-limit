@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""ChromeOS EC battery sustain charge limit controller for kukui (EC_CMD_CHARGE_CONTROL v2)."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import struct
+import sys
+
+EC_CMD_CHARGE_CONTROL = 0x0096
+EC_CHARGE_CONTROL_MODE_NORMAL = 0
+EC_CHARGE_CONTROL_CMD_SET = 0
+EC_CHARGE_CONTROL_CMD_GET = 1
+
+# _IOWR(0xEC, 0, sizeof(struct cros_ec_command_v2_hdr == 20))
+IOCXCMD_V2 = (3 << 30) | (20 << 16) | (0xEC << 8) | 0
+
+
+class CrosEcCmd(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("command", ctypes.c_uint32),
+        ("outsize", ctypes.c_uint32),
+        ("insize", ctypes.c_uint32),
+        ("result", ctypes.c_uint32),
+        ("data", ctypes.c_uint8 * 64),
+    ]
+
+
+def _ec_charge_control(cmd: int, mode: int = 0, lower: int = -1, upper: int = -1) -> tuple[int, int, int, int]:
+    req = CrosEcCmd(version=2, command=EC_CMD_CHARGE_CONTROL, outsize=8, insize=8)
+    packed = struct.pack("<IBBbb", mode, cmd, 0, lower, upper)
+    for i, b in enumerate(packed):
+        req.data[i] = b
+    fd = os.open("/dev/cros_ec", os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, IOCXCMD_V2, req)
+    finally:
+        os.close(fd)
+    if req.result != 0:
+        raise RuntimeError(f"EC_CMD_CHARGE_CONTROL failed: ec_result={req.result}")
+    raw = bytes(req.data[:6])
+    r_mode, r_lower, r_upper = struct.unpack("<Ibb", raw)
+    return r_mode, 0, r_lower, r_upper
+
+
+def _read_battery_sysfs() -> str:
+    base = Path("/sys/class/power_supply/sbs-12-000b")
+    cap = (base / "capacity").read_text().strip() if (base / "capacity").exists() else "?"
+    st = (base / "status").read_text().strip() if (base / "status").exists() else "?"
+    return f"capacity={cap}% status={st}"
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Configure ChromeOS EC sustain SoC limits")
+    sub = p.add_subparsers(dest="action", required=True)
+
+    p_set = sub.add_parser("set", help="Set sustain SoC range [lower, upper]")
+    p_set.add_argument("lower", nargs="?", type=int, default=60)
+    p_set.add_argument("upper", nargs="?", type=int, default=75)
+
+    sub.add_parser("status", help="Read current EC sustain configuration")
+    sub.add_parser("normal", help="Restore unrestricted battery charging")
+
+    mode_names = {0: "normal", 1: "idle", 2: "discharge"}
+    args = p.parse_args()
+    if args.action == "set":
+        if not (20 <= args.lower <= args.upper <= 100):
+            print(f"Invalid bounds: 20 <= {args.lower} <= {args.upper} <= 100 required", file=sys.stderr)
+            return 2
+        _ec_charge_control(EC_CHARGE_CONTROL_CMD_SET, EC_CHARGE_CONTROL_MODE_NORMAL, args.lower, args.upper)
+        mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        mstr = mode_names.get(mode, str(mode))
+        print(f"EC charge limit active: mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
+    elif args.action == "normal":
+        _ec_charge_control(EC_CHARGE_CONTROL_CMD_SET, EC_CHARGE_CONTROL_MODE_NORMAL, -1, -1)
+        mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        mstr = mode_names.get(mode, str(mode))
+        print(f"EC charge limit cleared: mode={mstr}({mode}) lower={lower} upper={upper} ({_read_battery_sysfs()})")
+    else:
+        mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        mstr = mode_names.get(mode, str(mode))
+        print(f"mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

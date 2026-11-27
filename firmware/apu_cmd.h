@@ -28,9 +28,12 @@ struct apu_info_reply {
 } __attribute__((packed));
 
 /* GEMM INT8: C[M x N] = requant(sum_k (A[M x K] - zp_a) * (B[K x N] - zp_b) + bias[N]) */
-/* flags: bit0 = out_i32 (else requant i8), bit1 = relu */
+/* flags: bit0 = out_i32 (else requant i8), bit1 = relu,
+ *        bit2 = per_channel (extra BO holds out_ch * {int32 mult, int32 rshift};
+ *               args.mult = act_min, args.shift = act_max) */
 #define APU_GEMM_FLAG_OUT_I32		(1U << 0)
 #define APU_GEMM_FLAG_RELU		(1U << 1)
+#define APU_GEMM_FLAG_PER_CHANNEL	(1U << 2)
 
 struct apu_gemm_i8_args {
 	uint32_t m;

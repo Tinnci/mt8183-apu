@@ -15,6 +15,7 @@ _lib = ctypes.CDLL(str(_LIB_PATH) if _LIB_PATH.exists() else "libmtk_apu.so")
 # Command / operation flags matching firmware/apu_cmd.h
 APU_GEMM_FLAG_OUT_I32 = 1 << 0
 APU_GEMM_FLAG_RELU = 1 << 1
+APU_GEMM_FLAG_PER_CHANNEL = 1 << 2
 
 APU_VEC_ADD = 0
 APU_VEC_MUL = 1
@@ -93,6 +94,32 @@ _lib.mtk_apu_conv2d_i8.argtypes = [
 ]
 _lib.mtk_apu_conv2d_i8.restype = ctypes.c_int
 
+_lib.mtk_apu_bo_alloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_lib.mtk_apu_bo_alloc.restype = ctypes.c_void_p
+_lib.mtk_apu_bo_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_lib.mtk_apu_bo_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+_lib.mtk_apu_bo_write.restype = ctypes.c_int
+_lib.mtk_apu_bo_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+_lib.mtk_apu_bo_read.restype = ctypes.c_int
+
+_lib.mtk_apu_gemm_i8_bo.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+    ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+    ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint32),
+]
+_lib.mtk_apu_gemm_i8_bo.restype = ctypes.c_int
+
+_lib.mtk_apu_conv2d_i8_bo.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.POINTER(ApuConv2dI8Args), ctypes.c_int,
+    ctypes.POINTER(ctypes.c_uint32),
+]
+_lib.mtk_apu_conv2d_i8_bo.restype = ctypes.c_int
+
 _lib.mtk_apu_vec_op_f32.argtypes = [
     ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -135,11 +162,47 @@ def _alloc_out(typecode, count, use_numpy):
     return buf, ctypes.addressof(raw)
 
 
+class APUBuffer:
+    """Persistent IOMMU-mapped DMA buffer for zero-copy weight/activation reuse."""
+
+    def __init__(self, ctx, size: int):
+        self._ctx = ctx
+        self.size = int(size)
+        self._bo = _lib.mtk_apu_bo_alloc(ctx, self.size)
+        if not self._bo:
+            raise MemoryError(f"Failed to allocate APU BO of {self.size} bytes")
+
+    def write(self, data, size: int | None = None) -> None:
+        buf = bytes(data) if not isinstance(data, (bytes, bytearray, memoryview)) else data
+        n = len(buf) if size is None else int(size)
+        cbuf = (ctypes.c_uint8 * n).from_buffer_copy(buf[:n])
+        rc = _lib.mtk_apu_bo_write(self._bo, cbuf, n)
+        if rc < 0:
+            raise OSError(-rc, "mtk_apu_bo_write failed")
+
+    def read(self, size: int | None = None) -> bytes:
+        n = self.size if size is None else int(size)
+        out = bytearray(n)
+        cbuf = (ctypes.c_uint8 * n).from_buffer(out)
+        rc = _lib.mtk_apu_bo_read(self._bo, cbuf, n)
+        if rc < 0:
+            raise OSError(-rc, "mtk_apu_bo_read failed")
+        return bytes(out)
+
+    def close(self) -> None:
+        if self._bo and self._ctx:
+            _lib.mtk_apu_bo_free(self._ctx, self._bo)
+            self._bo = None
+
+
 class MTKAPU:
     def __init__(self):
         self._ctx = _lib.mtk_apu_open()
         if not self._ctx:
             raise OSError("Failed to open drm_apu device (/dev/dri/renderD*)")
+
+    def alloc_bo(self, size: int) -> APUBuffer:
+        return APUBuffer(self._ctx, size)
 
     def close(self):
         if self._ctx:
@@ -230,6 +293,38 @@ class MTKAPU:
         if use_np:
             out_buf = out_buf.reshape((cfg.out_h, cfg.out_w, out_ch))
         return out_buf, cyc.value
+
+    def gemm_i8_bo(self, bo_a, bo_b, bo_c, m, n, k, bo_bias=None, bo_qparams=None,
+                   zp_a=0, zp_b=0, zp_out=0, mult_or_min=0x40000000, shift_or_max=0,
+                   flags=0, core=0):
+        """Execute INT8 GEMM on persistent APUBuffers and return cycles."""
+        cyc = ctypes.c_uint32(0)
+        rc = _lib.mtk_apu_gemm_i8_bo(
+            self._ctx, core, bo_a._bo, bo_b._bo,
+            bo_bias._bo if bo_bias is not None else None,
+            bo_qparams._bo if bo_qparams is not None else None,
+            bo_c._bo, m, n, k, zp_a, zp_b, zp_out,
+            mult_or_min, shift_or_max, flags, ctypes.byref(cyc)
+        )
+        if rc < 0:
+            raise OSError(-rc, f"mtk_apu_gemm_i8_bo failed on core {core}")
+        return cyc.value
+
+    def conv2d_i8_bo(self, bo_in, bo_flt, bo_out, cfg, bo_bias=None, bo_qparams=None,
+                     depthwise=False, core=0):
+        """Execute INT8 Conv2D/DWConv2D on persistent APUBuffers and return cycles."""
+        if not isinstance(cfg, ApuConv2dI8Args):
+            cfg = ApuConv2dI8Args(**cfg)
+        cyc = ctypes.c_uint32(0)
+        rc = _lib.mtk_apu_conv2d_i8_bo(
+            self._ctx, core, bo_in._bo, bo_flt._bo,
+            bo_bias._bo if bo_bias is not None else None,
+            bo_qparams._bo if bo_qparams is not None else None,
+            bo_out._bo, ctypes.byref(cfg), 1 if depthwise else 0, ctypes.byref(cyc)
+        )
+        if rc < 0:
+            raise OSError(-rc, f"mtk_apu_conv2d_i8_bo failed on core {core}")
+        return cyc.value
 
     def vec_op_f32(self, op, a, b=None, core=0):
         """Execute FP32 vector operation on VP6 core and return (output_buffer, cycles)."""

@@ -28,6 +28,8 @@ int mtk_apu_is_online(mtk_apu_ctx_t *ctx, uint32_t core);
 mtk_apu_bo_t *mtk_apu_bo_alloc(mtk_apu_ctx_t *ctx, size_t size);
 void mtk_apu_bo_free(mtk_apu_ctx_t *ctx, mtk_apu_bo_t *bo);
 int mtk_apu_bo_sync(mtk_apu_bo_t *bo, int to_device);
+int mtk_apu_bo_write(mtk_apu_bo_t *bo, const void *src, size_t len);
+int mtk_apu_bo_read(mtk_apu_bo_t *bo, void *dst, size_t len);
 
 int mtk_apu_exec(mtk_apu_ctx_t *ctx, uint32_t core, uint32_t cmd,
 		 mtk_apu_bo_t **bos, uint32_t bo_count,
@@ -53,6 +55,20 @@ int mtk_apu_conv2d_i8(mtk_apu_ctx_t *ctx, uint32_t core,
 		      const int8_t *inp, const int8_t *flt, const int32_t *bias,
 		      int8_t *out, const struct apu_conv2d_i8_args *cfg,
 		      int depthwise, uint32_t *cycles_out);
+
+int mtk_apu_gemm_i8_bo(mtk_apu_ctx_t *ctx, uint32_t core,
+		       mtk_apu_bo_t *bo_a, mtk_apu_bo_t *bo_b,
+		       mtk_apu_bo_t *bo_bias, mtk_apu_bo_t *bo_qparams,
+		       mtk_apu_bo_t *bo_c, uint32_t m, uint32_t n, uint32_t k,
+		       int32_t zp_a, int32_t zp_b, int32_t zp_out,
+		       int32_t mult_or_min, int32_t shift_or_max, uint32_t flags,
+		       uint32_t *cycles_out);
+
+int mtk_apu_conv2d_i8_bo(mtk_apu_ctx_t *ctx, uint32_t core,
+			 mtk_apu_bo_t *bo_in, mtk_apu_bo_t *bo_flt,
+			 mtk_apu_bo_t *bo_bias, mtk_apu_bo_t *bo_qparams,
+			 mtk_apu_bo_t *bo_out, const struct apu_conv2d_i8_args *cfg,
+			 int depthwise, uint32_t *cycles_out);
 
 int mtk_apu_vec_op_f32(mtk_apu_ctx_t *ctx, uint32_t core, uint32_t op,
 		       const float *a, const float *b, float *c, uint32_t count,

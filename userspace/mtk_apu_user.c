@@ -202,6 +202,24 @@ int mtk_apu_bo_sync(mtk_apu_bo_t *bo, int to_device)
 	return xioctl(bo->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
 }
 
+int mtk_apu_bo_write(mtk_apu_bo_t *bo, const void *src, size_t len)
+{
+	if (!bo || !bo->map || (!src && len > 0) || len > bo->size)
+		return -EINVAL;
+	if (len > 0)
+		memcpy(bo->map, src, len);
+	return 0;
+}
+
+int mtk_apu_bo_read(mtk_apu_bo_t *bo, void *dst, size_t len)
+{
+	if (!bo || !bo->map || (!dst && len > 0) || len > bo->size)
+		return -EINVAL;
+	if (len > 0)
+		memcpy(dst, bo->map, len);
+	return 0;
+}
+
 int mtk_apu_exec(mtk_apu_ctx_t *ctx, uint32_t core, uint32_t cmd,
 		 mtk_apu_bo_t **bos, uint32_t bo_count,
 		 const void *in_data, uint16_t in_size,
@@ -506,5 +524,80 @@ int mtk_apu_vec_op_f32(mtk_apu_ctx_t *ctx, uint32_t core, uint32_t op,
 	mtk_apu_bo_free(ctx, bo_a);
 	mtk_apu_bo_free(ctx, bo_b);
 	mtk_apu_bo_free(ctx, bo_c);
+	return ret;
+}
+
+int mtk_apu_gemm_i8_bo(mtk_apu_ctx_t *ctx, uint32_t core,
+		       mtk_apu_bo_t *bo_a, mtk_apu_bo_t *bo_b,
+		       mtk_apu_bo_t *bo_bias, mtk_apu_bo_t *bo_qparams,
+		       mtk_apu_bo_t *bo_c, uint32_t m, uint32_t n, uint32_t k,
+		       int32_t zp_a, int32_t zp_b, int32_t zp_out,
+		       int32_t mult_or_min, int32_t shift_or_max, uint32_t flags,
+		       uint32_t *cycles_out)
+{
+	if (!ctx || !bo_a || !bo_b || !bo_c)
+		return -EINVAL;
+	if ((flags & APU_GEMM_FLAG_PER_CHANNEL) && !bo_qparams)
+		return -EINVAL;
+
+	struct apu_gemm_i8_args args = {
+		.m = m, .n = n, .k = k,
+		.zp_a = zp_a, .zp_b = zp_b, .zp_out = zp_out,
+		.mult = mult_or_min, .shift = shift_or_max,
+		.flags = flags, .has_bias = bo_bias ? 1U : 0U,
+	};
+	mtk_apu_bo_t *bos[5] = { bo_a, bo_b, bo_c, NULL, NULL };
+	uint32_t nbos = 3U;
+	if (bo_bias)
+		bos[nbos++] = bo_bias;
+	if (flags & APU_GEMM_FLAG_PER_CHANNEL)
+		bos[nbos++] = bo_qparams;
+
+	struct apu_gemm_i8_reply rep = {0};
+	uint16_t out_sz = sizeof(rep);
+	uint16_t fw_res = 0;
+	int ret = mtk_apu_exec(ctx, core, APU_CMD_GEMM_I8, bos, nbos,
+			       &args, sizeof(args), &rep, &out_sz, &fw_res, 15000);
+	if (ret == 0 && fw_res == 0) {
+		if (cycles_out)
+			*cycles_out = rep.cycles;
+	} else if (ret == 0) {
+		ret = -EIO;
+	}
+	return ret;
+}
+
+int mtk_apu_conv2d_i8_bo(mtk_apu_ctx_t *ctx, uint32_t core,
+			 mtk_apu_bo_t *bo_in, mtk_apu_bo_t *bo_flt,
+			 mtk_apu_bo_t *bo_bias, mtk_apu_bo_t *bo_qparams,
+			 mtk_apu_bo_t *bo_out, const struct apu_conv2d_i8_args *cfg,
+			 int depthwise, uint32_t *cycles_out)
+{
+	if (!ctx || !bo_in || !bo_flt || !bo_out || !cfg)
+		return -EINVAL;
+	if ((cfg->flags & APU_GEMM_FLAG_PER_CHANNEL) && !bo_qparams)
+		return -EINVAL;
+
+	struct apu_conv2d_i8_args args = *cfg;
+	args.has_bias = bo_bias ? 1U : 0U;
+	mtk_apu_bo_t *bos[5] = { bo_in, bo_flt, bo_out, NULL, NULL };
+	uint32_t nbos = 3U;
+	if (bo_bias)
+		bos[nbos++] = bo_bias;
+	if (args.flags & APU_GEMM_FLAG_PER_CHANNEL)
+		bos[nbos++] = bo_qparams;
+
+	struct apu_gemm_i8_reply rep = {0};
+	uint16_t out_sz = sizeof(rep);
+	uint16_t fw_res = 0;
+	int ret = mtk_apu_exec(ctx, core,
+			       depthwise ? APU_CMD_DEPTHWISE_CONV2D_I8 : APU_CMD_CONV2D_I8,
+			       bos, nbos, &args, sizeof(args), &rep, &out_sz, &fw_res, 20000);
+	if (ret == 0 && fw_res == 0) {
+		if (cycles_out)
+			*cycles_out = rep.cycles;
+	} else if (ret == 0) {
+		ret = -EIO;
+	}
 	return ret;
 }
