@@ -1,0 +1,13 @@
+[Unit]
+Description=Start MT8183 Dual-Core VP6 APU Remoteprocs
+After=systemd-udev-settle.service local-fs.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mtk-apu-ctl start
+ExecStop=/usr/local/sbin/mtk-apu-ctl stop
+
+[Install]
+WantedBy=multi-user.target

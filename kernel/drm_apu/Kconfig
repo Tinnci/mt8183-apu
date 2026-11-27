@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_APU
+	tristate "APU (AI Processor Unit)"
+	depends on DRM
+	select DRM_GEM_DMA_HELPER
+	select DRM_SCHED
+	help
+	  Provides a DRM driver infrastructure for AI Processor Unit (APU)
+	  co-processors using GEM buffers, IOMMU mappings, and GPU scheduler.
+
+config DRM_MTK_APU
+	tristate "MTK VP6 APU DRM driver"
+	depends on MTK_APU && DRM_APU && RPMSG
+	help
+	  Enables support for the MediaTek MT8183 dual-core VP6 APU via RPMsg.

@@ -1,0 +1,8 @@
+.toolchain/
+firmware/build/
+userspace/*.o
+userspace/*.so
+userspace/mtk-apu-test
+__pycache__/
+*.pyc
+.DS_Store

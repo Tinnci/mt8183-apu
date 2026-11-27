@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+
+find_node() {
+	target="$1"
+	for r in /sys/class/remoteproc/remoteproc*; do
+		[ -r "$r/name" ] || continue
+		if [ "$(cat "$r/name")" = "$target" ]; then
+			echo "$r"
+			return 0
+		fi
+	done
+	return 1
+}
+
+do_start() {
+	[ -f /lib/firmware/mediatek/mt8183/apu0.elf ] || { echo "Missing apu0.elf" >&2; exit 1; }
+	[ -f /lib/firmware/mediatek/mt8183/apu1.elf ] || { echo "Missing apu1.elf" >&2; exit 1; }
+
+	r0=""
+	r1=""
+	i=0
+	while [ "$i" -lt 30 ]; do
+		r0=$(find_node "19180000.apu" || true)
+		r1=$(find_node "19280000.apu" || true)
+		[ -n "$r0" ] && [ -n "$r1" ] && break
+		sleep 0.5
+		i=$((i + 1))
+	done
+	[ -n "$r0" ] && [ -n "$r1" ] || { echo "Timed out waiting for APU remoteproc nodes" >&2; exit 1; }
+
+	for r in "$r0" "$r1"; do
+		st=$(cat "$r/state")
+		if [ "$st" = "offline" ]; then
+			echo start > "$r/state"
+		fi
+		st=$(cat "$r/state")
+		if [ "$st" != "running" ]; then
+			echo "APU $r failed to start (state=$st)" >&2
+			exit 1
+		fi
+	done
+}
+
+do_stop() {
+	for target in 19180000.apu 19280000.apu; do
+		r=$(find_node "$target" || true)
+		[ -n "$r" ] || continue
+		if [ "$(cat "$r/state")" = "running" ]; then
+			echo stop > "$r/state" || true
+		fi
+	done
+}
+
+case "${1:-start}" in
+	start) do_start ;;
+	stop)  do_stop ;;
+	*)     echo "Usage: $0 {start|stop}" >&2; exit 2 ;;
+esac
