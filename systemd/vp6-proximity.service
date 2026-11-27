@@ -1,0 +1,12 @@
+[Unit]
+Description=MT8183 VP6 Core 1 2-FPS Front Camera Proximity Daemon
+After=pipewire.service wireplumber.service ha-shell.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/mtk-apu/vp6_proximity.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

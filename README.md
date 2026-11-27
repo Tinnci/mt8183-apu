@@ -43,7 +43,19 @@ Open-source bare-metal Xtensa LX7 Vision P6 (`MVPU6_0226`) firmware, Linux 6.18 
 - `firmware/` — Bare-metal Xtensa LX7 firmware (`start.S`, `linker.ld.in`, `mpu.c`, `virtio_rpmsg.c`, `rsc_table.c`, `ops.c`, `trace.c`, `main.c`) producing `apu0.elf` and `apu1.elf`.
 - `kernel/` — Linux 6.18 `mtk_apu_rproc.c`, `drm_apu/`, and `gen_patches.py` (which exports patches `0006`–`0009` into `mt8183-isp50-port/patches/`).
 - `userspace/` — C library `libmtk_apu.so`, `mtk-apu-test`, Python `ctypes` wrapper (`mtk_apu.py`), and 3-layer INT8 CNN+MLP benchmark (`bench_nn.py`).
-- `systemd/` — `mtk-apu-ctl` and `mtk-apu.service` to auto-start both VP6 remoteproc cores at boot.
+- `daemons/` — Live Home Assistant NPU daemons (`vp6_vad_proxy.py` on VP6 Core 0, `vp6_proximity.py` on VP6 Core 1, pure-Python `mqtt_lite.py`, and `test_daemons.py`).
+- `systemd/` — System boot service (`mtk-apu-ctl`, `mtk-apu.service`) plus user units (`vp6-vad-proxy.service`, `vp6-proximity.service`, `wyoming-satellite-vp6-vad.conf`).
+
+---
+
+## Live Home Assistant NPU Daemons (`daemons/`)
+
+1. **VP6 Core 0 Audio VAD Wyoming Proxy (`daemons/vp6_vad_proxy.py`)**:
+   - Sits between `wyoming-satellite` (`:10401`) and `wyoming-openwakeword` (`:10400`), computing 3 quantized `GEMM_I8` layers (Hann DFT basis + 2-layer speech-vs-noise MLP, `~1.3M` VP6 cycles / `~25–40 ms` per 160 ms window) with a 0.8 s pre-roll ring buffer and 2.5 s hangover.
+   - Verified on `google,krane-sku0`: cuts `wyoming-openwakeword` container CPU from **`34.46%` → `0.00%`** idle while forwarding `0%` of quiet frames after initial priming (`~3%` of one core for the proxy).
+2. **VP6 Core 1 2-FPS Front-Camera Proximity TinyCNN (`daemons/vp6_proximity.py`)**:
+   - Captures single-shot `64×48 RGB888` reset-exposure frames from `ov02a10` at 1–2 FPS, runs a 3-layer zero-mean contrast quantized INT8 CNN + FP32 Softmax (`32×32×3 → 16×16×8 → 8×8×16 → pooled 32 → 16 → 3`, `~9.4M` VP6 cycles / `~58–69 ms/frame`) to classify `empty` / `far` / `near`.
+   - Drives `ha-shell` Far StandBy ↔ Interactive Bento over `org.gnome.ScreenSaver` session D-Bus and publishes 4 HA MQTT Discovery entities (`binary_sensor.kukui_mt8183_vp6_npu_kukui_vp6_visual_presence`, `sensor.kukui_mt8183_vp6_npu_kukui_vp6_proximity`, `binary_sensor.kukui_mt8183_vp6_npu_kukui_vp6_voice_activity`, `sensor.kukui_mt8183_vp6_npu_kukui_vp6_vad_gate`).
 
 ---
 
