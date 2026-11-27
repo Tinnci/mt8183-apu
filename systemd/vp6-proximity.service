@@ -1,5 +1,5 @@
 [Unit]
-Description=MT8183 VP6 Core 1 2-FPS Front Camera Proximity Daemon
+Description=MT8183 VP6 Core 1 2-FPS Front-Camera MobileNetV1 Person Proximity Daemon
 After=network-online.target pipewire.service wireplumber.service
 Wants=pipewire.service
 StartLimitIntervalSec=0

@@ -6,3 +6,6 @@ userspace/mtk-apu-test
 __pycache__/
 *.pyc
 .DS_Store
+daemons/*.so
+daemons/*.o
+daemons/obj/

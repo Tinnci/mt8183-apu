@@ -1,5 +1,5 @@
 [Unit]
-Description=MT8183 VP6 Core 0 Audio VAD Wyoming Proxy
+Description=MT8183 VP6 Core 0 Native microWakeWord & Audio VAD Wyoming Proxy
 After=network-online.target pipewire.service
 Wants=network-online.target
 StartLimitIntervalSec=0

@@ -1,0 +1,29 @@
+table inet filter
+flush table inet filter
+
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept comment "Accept any localhost traffic"
+		ct state established,related accept comment "Accept traffic originated from us"
+		ct state invalid drop comment "Drop invalid connections"
+		ip protocol icmp icmp type { echo-reply, destination-unreachable, echo-request, time-exceeded, parameter-problem } accept
+		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept
+		icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+		icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } ip6 saddr fe80::/10 accept
+		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+		iifname "wwan*" drop
+		iifname "usb*" accept
+		iifname "wlan*" udp dport 67 accept
+		iifname "wlan*" tcp dport 53 accept
+		iifname "wlan*" udp dport 53 accept
+		tcp dport 22 accept comment "SSH"
+		udp dport 60000-60010 accept comment "Mosh"
+		tcp dport 8123 accept comment "Home Assistant Web UI"
+		udp dport 10181 accept comment "zM1 UDP response"
+		udp dport 5353 accept comment "mDNS / HomeKit Discovery"
+		udp dport 5540 accept comment "Matter / CHIP commissioning"
+		tcp dport 21063-21065 accept comment "HomeKit Bridge"
+		tcp dport 1883 accept comment "MQTT Broker"
+	}
+}
