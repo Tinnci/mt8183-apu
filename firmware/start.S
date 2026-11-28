@@ -336,3 +336,18 @@ apu_probe_exec:
 	l32i	a15, a1, 16
 	addi	a1, a1, 32
 	ret
+
+	.text
+	.align 4
+	.global apu_call_on_stack
+/* uint32_t apu_call_on_stack(uint32_t new_sp, uint32_t (*fn)(void *), void *ctx) */
+apu_call_on_stack:
+	addi	a2, a2, -16
+	s32i	a0, a2, 12
+	s32i	a1, a2, 8
+	mov	a1, a2
+	mov	a2, a4
+	callx0	a3
+	l32i	a0, a1, 12
+	l32i	a1, a1, 8
+	ret

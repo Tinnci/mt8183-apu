@@ -15,6 +15,7 @@ from collections import deque
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import signal
 import sys
@@ -515,8 +516,30 @@ class WyomingVADProxyServer:
         finally:
             self._mqtt_task_busy = False
 
+    def _write_vad_snapshot(self) -> None:
+        uid = os.getuid()
+        snap_path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")) / "vp6-vad.json"
+        payload = {
+            "state": self.gate_state,
+            "ambient_rms": round(self.last_rms, 1),
+            "speech_score": round(self.last_score, 3),
+            "mode": self.mode,
+            "detections": self.detections,
+            "updated_ts": round(time.time(), 3),
+        }
+        tmp = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
+        try:
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, snap_path)
+        except OSError:
+            pass
+
     def _schedule_telemetry(self, force: bool = False) -> None:
         now = time.monotonic()
+        if force or (now - getattr(self, "_last_snap_write", 0.0)) >= 2.0:
+            self._last_snap_write = now
+            self._write_vad_snapshot()
         voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         if not force and voice_on == self.last_published_voice and (now - self.last_mqtt_pub) < 5.0:
             return

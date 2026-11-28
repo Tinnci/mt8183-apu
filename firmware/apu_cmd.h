@@ -133,6 +133,8 @@ struct apu_shift_concat_i8_args {
 	uint32_t row_bytes;
 } __attribute__((packed));
 
+#define APU_GRAPH_FLAG_TCM_PINGPONG		(1U << 0)
+
 struct apu_graph_args {
 	uint32_t num_steps;
 	uint32_t flags;

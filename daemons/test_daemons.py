@@ -13,10 +13,13 @@ import struct
 import threading
 import time
 from types import SimpleNamespace
+import urllib.error
+import urllib.request
 
+from earcon_engine import compute_adaptive_scale
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
 from vp6_microwakeword import VP6MicroWakeWord
-from vp6_proximity import DEFAULT_VIDEO_DEV, V4L2Cam
+from vp6_proximity import DEFAULT_VIDEO_DEV, V4L2Cam, quantize_exposure, seed_exposure_from_lux
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
 from vp6_vad_proxy import VP6AudioVAD, WyomingVADProxyServer, _encode_wyoming_frame, _read_wyoming_frame
 
@@ -87,10 +90,11 @@ def test_proximity_core1() -> None:
     models_dir = DEFAULT_MODEL_PATH.parent
     det = VP6PersonDetector(DEFAULT_MODEL_PATH, core=1)
     try:
-        # 1. TFLM official person.bmp -> person_prob > 0.75
+        # 1. TFLM official person.bmp -> person_prob > 0.85 and fast TCM-accelerated cycles
         img_person = _read_bmp_gray96(models_dir / "person.bmp")
         r_person = det.infer_gray96(img_person)
-        assert r_person["person_prob"] > 0.75, f"Expected person > 0.75, got {r_person}"
+        assert r_person["person_prob"] > 0.85, f"Expected person > 0.85, got {r_person}"
+        assert r_person["cycles"] < 95_000_000, f"VP6 regression: {r_person['cycles']} cyc"
         print(
             f"  [PASS] TFLM person.bmp: person={r_person['person_prob']:.4f} "
             f"cycles={r_person['cycles']} ({r_person['vp6_ms']:.1f} ms)"
@@ -100,27 +104,35 @@ def test_proximity_core1() -> None:
         img_empty = _read_bmp_gray96(models_dir / "no_person.bmp")
         r_empty = det.infer_gray96(img_empty)
         assert r_empty["person_prob"] < 0.35, f"Expected no_person < 0.35, got {r_empty}"
+        assert r_empty["cycles"] < 95_000_000, f"VP6 regression: {r_empty['cycles']} cyc"
         print(
             f"  [PASS] TFLM no_person.bmp: person={r_empty['person_prob']:.4f} "
             f"cycles={r_empty['cycles']} ({r_empty['vp6_ms']:.1f} ms)"
         )
 
-        # 3. Persistent V4L2Cam live capture -> VP6 Core 1 inference
+        # 3. Persistent V4L2Cam 10-bit MBRA live capture -> VP6 Core 1 + RGB API check
         cam = V4L2Cam(DEFAULT_VIDEO_DEV)
         try:
             cam.set_exposure(650, 64)
-            # 2 settle frames for manual exposure, then fast grab
             for _ in range(2):
-                cam.grab_gray96(rotate_180=True, wait_fresh=True)
+                cam.grab_gray96_stats(rotate_deg=0, wait_fresh=True)
             t0 = time.monotonic()
-            gray_live, mean_luma = cam.grab_gray96(rotate_180=True, wait_fresh=False)
+            gray_live, mean_luma, p50_luma, p98_luma = cam.grab_gray96_stats(rotate_deg=0, wait_fresh=False)
             cap_ms = (time.monotonic() - t0) * 1000.0
             assert len(gray_live) == 96 * 96
+            assert 0.0 <= p50_luma <= p98_luma <= 255.0
+            is10, awb_r, awb_b = cam.get_info()
+            assert is10 is True, "Expected 10-bit MBRA mode"
+            assert 0.625 <= awb_r <= 2.34 and 0.625 <= awb_b <= 2.34, f"AWB out of bounds: {awb_r}, {awb_b}"
+            rgb96, _, _, _ = cam.grab_rgb_stats(96, 96, rotate_deg=0, wait_fresh=False)
+            rgb320, _, _, _ = cam.grab_rgb_stats(320, 240, rotate_deg=0, wait_fresh=False)
+            assert len(rgb96) == 96 * 96 * 3
+            assert len(rgb320) == 320 * 240 * 3
             r_live = det.infer_gray96(gray_live)
             assert abs((r_live["person_prob"] + r_live["not_person_prob"]) - 1.0) < 1e-3
             print(
-                f"  [PASS] Live V4L2 ov02a10 -> VP6 Core 1: person={r_live['person_prob']:.4f} "
-                f"luma={mean_luma:.1f} cam={cap_ms:.1f} ms vp6={r_live['vp6_ms']:.1f} ms"
+                f"  [PASS] Live V4L2 MBRA 10-bit -> VP6 Core 1: person={r_live['person_prob']:.4f} "
+                f"p50={p50_luma:.1f} awb=({awb_r:.2f},{awb_b:.2f}) cam={cap_ms:.1f} ms vp6={r_live['vp6_ms']:.1f} ms"
             )
         finally:
             cam.close()
@@ -467,9 +479,78 @@ def test_microwakeword_core0() -> None:
     print("  [PASS] Wyoming vad-proxy describe forwarding in failover/proxy mode")
 
 
+def test_ae_and_earcon_logic() -> None:
+    print("=== Testing Exposure-First Anti-Banding & Adaptive Earcon Logic ===")
+    assert quantize_exposure(1386, 3196, 50) == 1250
+    assert quantize_exposure(4167, 7196, 50) == 4167
+    assert quantize_exposure(200, 3196, 50) == 200
+    vb_dim, exp_dim, _ = seed_exposure_from_lux(5.0, 50)
+    assert vb_dim == 6000 and exp_dim >= 4167
+    vb_day, exp_day, _ = seed_exposure_from_lux(100.0, 50)
+    assert vb_day == 2000 and exp_day <= 3196
+    assert compute_adaptive_scale(1.0, {"proximity_zone": "near", "als_lux": 5.0}, {"ambient_rms": 40.0}, is_night=True) == 0.8
+    assert compute_adaptive_scale(0.8, {"proximity_zone": "far", "als_lux": 100.0}, {"ambient_rms": 350.0}, is_night=False) == 0.88
+    assert 0.05 <= compute_adaptive_scale(0.01, None, None, is_night=True) <= 1.0
+    print("  [PASS] AE quantization, adaptive VBLANK seeding, and adaptive earcon scaling")
+
+
+def test_voice_control_api() -> None:
+    print("=== Testing Voice Context & Action Control Layer API ===")
+    base = "http://127.0.0.1:10710"
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=1.0) as r:
+            assert r.status == 200
+    except (OSError, urllib.error.URLError):
+        print("  [SKIP] kukui-display-agent not running on 127.0.0.1:10710")
+        return
+
+    with urllib.request.urlopen(f"{base}/voice/context", timeout=1.5) as r:
+        assert r.status == 200
+        ctx = json.loads(r.read().decode())
+    for k in ("voice", "room", "audio", "display", "cues"):
+        assert k in ctx, f"Missing {k} in /voice/context"
+    assert ctx["ok"] is True and len(ctx["cues"]) >= 5
+
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        f"{base}/voice/cue",
+        data=json.dumps({"cue": "confirmation"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=1.5) as r:
+        cue_ms = (time.monotonic() - t0) * 1000.0
+        assert r.status == 200 and cue_ms < 100.0, f"Slow /voice/cue: {cue_ms:.1f}ms"
+        assert json.loads(r.read().decode())["ok"] is True
+
+    req2 = urllib.request.Request(
+        f"{base}/voice/action",
+        data=json.dumps({"action": "show_voice_card", "title": "Test", "summary": "OK"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req2, timeout=1.5) as r:
+        assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+
+    req_bad = urllib.request.Request(
+        f"{base}/voice/action",
+        data=json.dumps({"action": "invalid_noop"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req_bad, timeout=1.5)
+        raise AssertionError("Expected HTTP 400 on invalid_noop action")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400
+    print(f"  [PASS] Voice /voice/context, /voice/cue ({cue_ms:.1f} ms), and /voice/action contract")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
+    test_ae_and_earcon_logic()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()
+    test_voice_control_api()
     print("ALL DAEMON VP6 TESTS PASSED!")

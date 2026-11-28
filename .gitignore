@@ -9,3 +9,8 @@ __pycache__/
 daemons/*.so
 daemons/*.o
 daemons/obj/
+datasets/
+.venv/
+tools/presence_eval/.venv/
+*.raw
+*.npz

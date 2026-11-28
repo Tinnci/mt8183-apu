@@ -27,6 +27,7 @@ for _p in APU_PATHS:
 from mtk_apu import (
     APU_GEMM_FLAG_PER_CHANNEL,
     APU_GRAPH_BO_NONE,
+    APU_GRAPH_FLAG_TCM_PINGPONG,
     APU_GRAPH_OP_AVGPOOL_I8,
     APU_GRAPH_OP_CONV2D_I8,
     APU_GRAPH_OP_DEPTHWISE_CONV2D_I8,
@@ -251,6 +252,7 @@ class VP6PersonDetector:
                 max_act_bytes = max(max_act_bytes, sz)
 
         self.act_bos = [self.apu.alloc_bo(max_act_bytes), self.apu.alloc_bo(max_act_bytes)]
+        self.graph_flags = APU_GRAPH_FLAG_TCM_PINGPONG if max_act_bytes <= 65536 else 0
         # data_bos layout: [0]=weights_bo (VP6 da idx 1), [1]=act0 (idx 2), [2]=act1 (idx 3)
         weights_blob = bytearray()
         graph_steps: list[ApuGraphStep] = []
@@ -462,7 +464,7 @@ class VP6PersonDetector:
 
         t0 = time.monotonic()
         total_cycles = self.apu.exec_graph(
-            self.steps_bo, self.num_steps, self.data_bos, core=self.core,
+            self.steps_bo, self.num_steps, self.data_bos, flags=self.graph_flags, core=self.core,
         )
         raw = self.act_bos[self.sm_slot].read(2)
         q0, q1 = struct.unpack("<bb", raw)

@@ -31,7 +31,7 @@ MF_OBJS := $(patsubst %.cc,obj/%.o,$(notdir $(MF_CXX_SRCS))) obj/micro_fe_wrap.o
 all: libv4l2_cam.so
 
 libv4l2_cam.so: v4l2_cam.c
-	$(CC) $(CFLAGS) -shared $< -o $@
+	$(CC) $(CFLAGS) -shared $< -lm -o $@
 
 obj:
 	mkdir -p $@

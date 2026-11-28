@@ -22,6 +22,9 @@ struct apu_dev_request {
 
 static uint32_t jobs_done;
 
+extern uint32_t apu_call_on_stack(uint32_t new_sp, uint32_t (*fn)(void *), void *ctx);
+#define APU_TCM_STACK_TOP (APU_TCM_BASE + 0x1fff0U)
+
 static inline uint32_t read_ccount(void)
 {
 	uint32_t c;
@@ -89,6 +92,18 @@ static void mem_fill_u8(uint8_t *dst, uint8_t val, uint32_t len)
 	}
 	while (len--)
 		*dst++ = val;
+}
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+	mem_copy_u8((uint8_t *)dst, (const uint8_t *)src, (uint32_t)n);
+	return dst;
+}
+
+void *memset(void *dst, int v, size_t n)
+{
+	mem_fill_u8((uint8_t *)dst, (uint8_t)v, (uint32_t)n);
+	return dst;
 }
 
 static inline int32_t hw_mul16s(int32_t a, int32_t b)
@@ -286,6 +301,13 @@ static inline int8_t requant_i32_to_i8_clamp(int32_t acc, int32_t mult, int32_t 
 	val = hw_max_i32(val, act_min);
 	val = hw_min_i32(val, act_max);
 	return (int8_t)val;
+}
+
+static __attribute__((noinline)) int8_t
+requant_one_i8_clamp(int32_t acc, int32_t mult, int32_t rshift,
+		     int32_t zp_out, int32_t act_min, int32_t act_max)
+{
+	return requant_i32_to_i8_clamp(acc, mult, rshift, zp_out, act_min, act_max);
 }
 
 /* Pure IEEE-754 single-precision float arithmetic in integer regs (no libgcc needed) */
@@ -587,16 +609,16 @@ static inline void requant_row_i32_to_i8_per_ch(const int32_t *src, int8_t *dst,
 		uint32_t *d32 = (uint32_t *)dst;
 		for (; c + 4U <= len; c += 4U) {
 			uint32_t q = c << 1;
-			uint32_t b0 = (uint8_t)requant_i32_to_i8_clamp(src[c + 0U], qparams[q + 0U], qparams[q + 1U], zp_out, act_min, act_max);
-			uint32_t b1 = (uint8_t)requant_i32_to_i8_clamp(src[c + 1U], qparams[q + 2U], qparams[q + 3U], zp_out, act_min, act_max);
-			uint32_t b2 = (uint8_t)requant_i32_to_i8_clamp(src[c + 2U], qparams[q + 4U], qparams[q + 5U], zp_out, act_min, act_max);
-			uint32_t b3 = (uint8_t)requant_i32_to_i8_clamp(src[c + 3U], qparams[q + 6U], qparams[q + 7U], zp_out, act_min, act_max);
+			uint32_t b0 = (uint8_t)requant_one_i8_clamp(src[c + 0U], qparams[q + 0U], qparams[q + 1U], zp_out, act_min, act_max);
+			uint32_t b1 = (uint8_t)requant_one_i8_clamp(src[c + 1U], qparams[q + 2U], qparams[q + 3U], zp_out, act_min, act_max);
+			uint32_t b2 = (uint8_t)requant_one_i8_clamp(src[c + 2U], qparams[q + 4U], qparams[q + 5U], zp_out, act_min, act_max);
+			uint32_t b3 = (uint8_t)requant_one_i8_clamp(src[c + 3U], qparams[q + 6U], qparams[q + 7U], zp_out, act_min, act_max);
 			*d32++ = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 		}
 	}
 	for (; c < len; c++) {
 		uint32_t q = c << 1;
-		dst[c] = requant_i32_to_i8_clamp(src[c], qparams[q], qparams[q + 1U], zp_out, act_min, act_max);
+		dst[c] = requant_one_i8_clamp(src[c], qparams[q], qparams[q + 1U], zp_out, act_min, act_max);
 	}
 }
 
@@ -613,37 +635,44 @@ tcm_dot_2x2(const int16_t *a0, const int16_t *a1,
 	int32_t acc01 = cr0[1];
 	int32_t acc10 = cr1[0];
 	int32_t acc11 = cr1[1];
-	const int16_t *a0_end2 = a0 + (bk & ~1U);
+	const int16_t *a0_end4 = a0 + (bk & ~3U);
+	const int16_t *a0_end = a0 + bk;
 
-	while (a0 < a0_end2) {
-		int32_t va0 = a0[0];
-		int32_t va1 = a1[0];
-		int32_t vb0 = b0[0];
-		int32_t vb1 = b1[0];
+	while (a0 < a0_end4) {
+		int32_t va0 = a0[0], va1 = a1[0], vb0 = b0[0], vb1 = b1[0];
 		acc00 += hw_mul16s(va0, vb0);
 		acc10 += hw_mul16s(va1, vb0);
 		acc01 += hw_mul16s(va0, vb1);
 		acc11 += hw_mul16s(va1, vb1);
 
-		va0 = a0[1];
-		va1 = a1[1];
-		vb0 = b0[1];
-		vb1 = b1[1];
+		va0 = a0[1]; va1 = a1[1]; vb0 = b0[1]; vb1 = b1[1];
 		acc00 += hw_mul16s(va0, vb0);
 		acc10 += hw_mul16s(va1, vb0);
 		acc01 += hw_mul16s(va0, vb1);
 		acc11 += hw_mul16s(va1, vb1);
 
-		a0 += 2;
-		a1 += 2;
-		b0 += 2;
-		b1 += 2;
+		va0 = a0[2]; va1 = a1[2]; vb0 = b0[2]; vb1 = b1[2];
+		acc00 += hw_mul16s(va0, vb0);
+		acc10 += hw_mul16s(va1, vb0);
+		acc01 += hw_mul16s(va0, vb1);
+		acc11 += hw_mul16s(va1, vb1);
+
+		va0 = a0[3]; va1 = a1[3]; vb0 = b0[3]; vb1 = b1[3];
+		acc00 += hw_mul16s(va0, vb0);
+		acc10 += hw_mul16s(va1, vb0);
+		acc01 += hw_mul16s(va0, vb1);
+		acc11 += hw_mul16s(va1, vb1);
+
+		a0 += 4;
+		a1 += 4;
+		b0 += 4;
+		b1 += 4;
 	}
-	if (bk & 1U) {
-		int32_t va0 = *a0;
-		int32_t va1 = *a1;
-		int32_t vb0 = *b0;
-		int32_t vb1 = *b1;
+	while (a0 < a0_end) {
+		int32_t va0 = *a0++;
+		int32_t va1 = *a1++;
+		int32_t vb0 = *b0++;
+		int32_t vb1 = *b1++;
 		acc00 += hw_mul16s(va0, vb0);
 		acc10 += hw_mul16s(va1, vb0);
 		acc01 += hw_mul16s(va0, vb1);
@@ -779,6 +808,7 @@ static uint16_t run_gemm_i8_core(const struct apu_gemm_i8_args *args,
 		       args->zp_b >= -32640 && args->zp_b <= 32639);
 
 	if (use_tcm) {
+		/* Scratch strictly within lower 120 KiB [0x00000..0x1DFFF] so [0x1E000..0x1FFFF] stack + upper 128 KiB ping-pong stay untouched */
 		enum { TM = 32U, TN = 32U, TK = 256U };
 		int16_t *A_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
 		int16_t *B_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x04000U);
@@ -1061,7 +1091,7 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 		     args.zp_filt >= -32640 && args.zp_filt <= 32639);
 
 	if (!depthwise && zp_ok && patch_k > 0U && patch_k <= 2048U) {
-		uint32_t toc_max = udiv_u32(65536U, patch_k);
+		uint32_t toc_max = udiv_u32(32768U, patch_k);
 		if (toc_max > 32U)
 			toc_max = 32U;
 		if (toc_max == 0U)
@@ -1073,10 +1103,10 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 			bp_max = 1U;
 
 		int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
-		int16_t *P_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x20000U);
-		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x24000U);
-		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x30000U);
-		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x30400U);
+		int16_t *P_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x10000U);
+		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x14000U);
+		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x15000U);
+		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x15400U);
 		uint32_t total_pix = umul_u32(args.out_h, args.out_w);
 		uint32_t kw_ic = umul_u32(args.kw, args.in_c);
 
@@ -1120,7 +1150,10 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 								continue;
 							}
 							const int8_t *in_px = inp + in_y_off + umul_u32((uint32_t)ix, args.in_c);
-							unpack_i8_sub_zp(in_px, pt + pos, args.in_c, args.zp_in);
+							if (args.in_c == 1U)
+								pt[pos] = (int16_t)((int32_t)in_px[0] - args.zp_in);
+							else
+								unpack_i8_sub_zp(in_px, pt + pos, args.in_c, args.zp_in);
 							pos += args.in_c;
 						}
 					}
@@ -1156,12 +1189,16 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 		   umul_u32(umul_u32(args.kh, args.kw), args.in_c) <= 16384U &&
 		   umul_u32(args.kh, in_row_stride) <= 32768U) {
 		int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
-		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x10000U);
-		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x11000U);
-		int16_t *R_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x14000U);
-		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x34000U);
+		int16_t *R_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x08000U);
+		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18000U);
+		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18400U);
+		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18800U);
 		uint32_t in_c = args.in_c;
 		uint32_t kw_ic = umul_u32(args.kw, in_c);
+		int32_t slot_iy[25];
+		const int16_t *r_rows[25];
+		for (uint32_t k = 0; k < 25U; k++)
+			slot_iy[k] = -999;
 
 		unpack_i8_sub_zp(flt, F_tcm, flt_elems, args.zp_filt);
 		for (uint32_t oc = 0; oc < in_c; oc++) {
@@ -1176,11 +1213,16 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 			int32_t iy0 = (int32_t)umul_u32(oy, args.stride_h) - (int32_t)args.pad_top;
 			for (uint32_t ky = 0; ky < args.kh; ky++) {
 				int32_t iy = iy0 + (int32_t)ky;
-				int16_t *row_tcm = R_tcm + umul_u32(ky, in_row_stride);
 				if (iy < 0 || (uint32_t)iy >= args.in_h) {
-					for (uint32_t i = 0; i < in_row_stride; i++)
-						row_tcm[i] = 0;
-				} else {
+					r_rows[ky] = NULL;
+					continue;
+				}
+				uint32_t slot = udiv_u32((uint32_t)iy, args.kh);
+				slot = (uint32_t)iy - umul_u32(slot, args.kh);
+				int16_t *row_tcm = R_tcm + umul_u32(slot, in_row_stride);
+				r_rows[ky] = row_tcm;
+				if (slot_iy[slot] != iy) {
+					slot_iy[slot] = iy;
 					const int8_t *in_row = inp + umul_u32((uint32_t)iy, in_row_stride);
 					unpack_i8_sub_zp(in_row, row_tcm, in_row_stride, args.zp_in);
 				}
@@ -1188,20 +1230,55 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 
 			for (uint32_t ox = 0; ox < args.out_w; ox++) {
 				int32_t ix0 = (int32_t)umul_u32(ox, args.stride_w) - (int32_t)args.pad_left;
-				for (uint32_t oc = 0; oc < in_c; oc++)
-					C_tcm[oc] = bias_tcm[oc];
+				if (args.kh == 3U && args.kw == 3U && r_rows[0] && r_rows[1] && r_rows[2] &&
+				    ix0 >= 0 && (uint32_t)(ix0 + 3) <= args.in_w) {
+					uint32_t xoff = umul_u32((uint32_t)ix0, in_c);
+					const int16_t *r0 = r_rows[0] + xoff;
+					const int16_t *r1 = r_rows[1] + xoff;
+					const int16_t *r2 = r_rows[2] + xoff;
+					const int16_t *f0 = F_tcm;
+					const int16_t *f1 = F_tcm + kw_ic;
+					const int16_t *f2 = f1 + kw_ic;
+					uint32_t c2 = in_c + in_c;
 
-				for (uint32_t ky = 0; ky < args.kh; ky++) {
-					const int16_t *row_tcm = R_tcm + umul_u32(ky, in_row_stride);
-					const int16_t *f_ky = F_tcm + umul_u32(ky, kw_ic);
-					for (uint32_t kx = 0; kx < args.kw; kx++) {
-						int32_t ix = ix0 + (int32_t)kx;
-						if (ix < 0 || (uint32_t)ix >= args.in_w)
+					for (uint32_t oc = 0; oc < in_c; oc++) {
+						int32_t acc = bias_tcm[oc];
+						acc += hw_mul16s(r0[oc], f0[oc]);
+						acc += hw_mul16s(r0[oc + in_c], f0[oc + in_c]);
+						acc += hw_mul16s(r0[oc + c2], f0[oc + c2]);
+						acc += hw_mul16s(r1[oc], f1[oc]);
+						acc += hw_mul16s(r1[oc + in_c], f1[oc + in_c]);
+						acc += hw_mul16s(r1[oc + c2], f1[oc + c2]);
+						acc += hw_mul16s(r2[oc], f2[oc]);
+						acc += hw_mul16s(r2[oc + in_c], f2[oc + in_c]);
+						acc += hw_mul16s(r2[oc + c2], f2[oc + c2]);
+						C_tcm[oc] = acc;
+					}
+				} else {
+					for (uint32_t oc = 0; oc < in_c; oc++)
+						C_tcm[oc] = bias_tcm[oc];
+
+					for (uint32_t ky = 0; ky < args.kh; ky++) {
+						const int16_t *row_tcm = r_rows[ky];
+						if (!row_tcm)
 							continue;
-						const int16_t *rp = row_tcm + umul_u32((uint32_t)ix, in_c);
-						const int16_t *fp = f_ky + umul_u32(kx, in_c);
-						for (uint32_t oc = 0; oc < in_c; oc++)
-							C_tcm[oc] += hw_mul16s(rp[oc], fp[oc]);
+						const int16_t *f_ky = F_tcm + umul_u32(ky, kw_ic);
+						for (uint32_t kx = 0; kx < args.kw; kx++) {
+							int32_t ix = ix0 + (int32_t)kx;
+							if (ix < 0 || (uint32_t)ix >= args.in_w)
+								continue;
+							const int16_t *rp = row_tcm + umul_u32((uint32_t)ix, in_c);
+							const int16_t *fp = f_ky + umul_u32(kx, in_c);
+							uint32_t oc = 0;
+							for (; oc + 4U <= in_c; oc += 4U) {
+								C_tcm[oc + 0U] += hw_mul16s(rp[oc + 0U], fp[oc + 0U]);
+								C_tcm[oc + 1U] += hw_mul16s(rp[oc + 1U], fp[oc + 1U]);
+								C_tcm[oc + 2U] += hw_mul16s(rp[oc + 2U], fp[oc + 2U]);
+								C_tcm[oc + 3U] += hw_mul16s(rp[oc + 3U], fp[oc + 3U]);
+							}
+							for (; oc < in_c; oc++)
+								C_tcm[oc] += hw_mul16s(rp[oc], fp[oc]);
+						}
 					}
 				}
 
@@ -1494,17 +1571,43 @@ static uint16_t handle_cmd_exec_graph(const uint8_t *in, uint16_t size_in,
 
 	const struct apu_graph_step *steps = (const struct apu_graph_step *)(uintptr_t)da[0];
 	dcache_invalidate_range(steps, umul_u32(args.num_steps, (uint32_t)sizeof(struct apu_graph_step)));
+
+	uint32_t eff_da[16];
+	uint32_t eff_sz[16];
+	uint16_t copy_n = (count <= 16U) ? count : 16U;
+	for (uint16_t k = 0; k < copy_n; k++) {
+		eff_da[k] = da[k];
+		eff_sz[k] = sz[k];
+	}
+
+	int use_tcm_pp = ((args.flags & APU_GRAPH_FLAG_TCM_PINGPONG) != 0U) &&
+			 (count >= 4U && count <= 16U) &&
+			 (sz[2] <= 0x10000U && sz[3] <= 0x10000U);
+	uint8_t last_c_bo = 0xffU;
+
 	uint32_t t0 = read_ccount();
+
+	if (use_tcm_pp) {
+		eff_da[2] = APU_TCM_BASE + 0x20000U;
+		eff_da[3] = APU_TCM_BASE + 0x30000U;
+		struct apu_graph_step st0;
+		mem_copy_u8((uint8_t *)&st0, (const uint8_t *)&steps[0], sizeof(st0));
+		if (st0.a_bo == 2U || st0.a_bo == 3U) {
+			dcache_invalidate_range((const void *)(uintptr_t)da[st0.a_bo], sz[st0.a_bo]);
+			mem_copy_u8((uint8_t *)(uintptr_t)eff_da[st0.a_bo],
+				    (const uint8_t *)(uintptr_t)da[st0.a_bo], sz[st0.a_bo]);
+		}
+	}
 
 	for (uint32_t i = 0; i < args.num_steps; i++) {
 		struct apu_graph_step st;
 		mem_copy_u8((uint8_t *)&st, (const uint8_t *)&steps[i], sizeof(st));
 
-		const void *a = graph_ptr_ro(da, sz, count, st.a_bo, st.a_off);
-		const void *b = graph_ptr_ro(da, sz, count, st.b_bo, st.b_off);
-		void *c = graph_ptr_rw(da, sz, count, st.c_bo, st.c_off);
-		const void *bias = graph_ptr_ro(da, sz, count, st.bias_bo, st.bias_off);
-		const void *qp = graph_ptr_ro(da, sz, count, st.qparams_bo, st.qparams_off);
+		const void *a = graph_ptr_ro(eff_da, eff_sz, count, st.a_bo, st.a_off);
+		const void *b = graph_ptr_ro(eff_da, eff_sz, count, st.b_bo, st.b_off);
+		void *c = graph_ptr_rw(eff_da, eff_sz, count, st.c_bo, st.c_off);
+		const void *bias = graph_ptr_ro(eff_da, eff_sz, count, st.bias_bo, st.bias_off);
+		const void *qp = graph_ptr_ro(eff_da, eff_sz, count, st.qparams_bo, st.qparams_off);
 		if (a == (const void *)(uintptr_t)1U || b == (const void *)(uintptr_t)1U ||
 		    bias == (const void *)(uintptr_t)1U || qp == (const void *)(uintptr_t)1U || !c)
 			return 22;
@@ -1528,6 +1631,13 @@ static uint16_t handle_cmd_exec_graph(const uint8_t *in, uint16_t size_in,
 		}
 		if (rc != 0U)
 			return rc;
+		last_c_bo = st.c_bo;
+	}
+
+	if (use_tcm_pp && (last_c_bo == 2U || last_c_bo == 3U)) {
+		mem_copy_u8((uint8_t *)(uintptr_t)da[last_c_bo],
+			    (const uint8_t *)(uintptr_t)eff_da[last_c_bo], sz[last_c_bo]);
+		dcache_flush_range((const void *)(uintptr_t)da[last_c_bo], sz[last_c_bo]);
 	}
 
 	uint32_t t1 = read_ccount();
@@ -1540,6 +1650,39 @@ static uint16_t handle_cmd_exec_graph(const uint8_t *in, uint16_t size_in,
 		*actual_out = (uint16_t)sizeof(rep);
 	}
 	return 0;
+}
+
+struct apu_tcm_cmd_ctx {
+	const uint8_t *in;
+	uint16_t size_in;
+	uint8_t *out;
+	uint16_t max_out;
+	uint16_t *actual_out;
+	const uint32_t *da;
+	const uint32_t *sz;
+	uint16_t count;
+	int depthwise;
+};
+
+static uint32_t tramp_gemm_i8(void *p)
+{
+	struct apu_tcm_cmd_ctx *c = (struct apu_tcm_cmd_ctx *)p;
+	return (uint32_t)handle_cmd_gemm_i8(c->in, c->size_in, c->out, c->max_out,
+					     c->actual_out, c->da, c->count);
+}
+
+static uint32_t tramp_conv2d_i8(void *p)
+{
+	struct apu_tcm_cmd_ctx *c = (struct apu_tcm_cmd_ctx *)p;
+	return (uint32_t)handle_cmd_conv2d_i8(c->in, c->size_in, c->out, c->max_out,
+					       c->actual_out, c->da, c->count, c->depthwise);
+}
+
+static uint32_t tramp_exec_graph(void *p)
+{
+	struct apu_tcm_cmd_ctx *c = (struct apu_tcm_cmd_ctx *)p;
+	return (uint32_t)handle_cmd_exec_graph(c->in, c->size_in, c->out, c->max_out,
+					       c->actual_out, c->da, c->sz, c->count);
 }
 
 void apu_handle_rpmsg(uint32_t src, uint32_t dst, const void *data, uint16_t len)
@@ -1576,6 +1719,18 @@ void apu_handle_rpmsg(uint32_t src, uint32_t dst, const void *data, uint16_t len
 	uint16_t actual_out = 0;
 	uint16_t res = 95; /* EOPNOTSUPP */
 
+	struct apu_tcm_cmd_ctx ctx = {
+		.in = in_ptr,
+		.size_in = size_in,
+		.out = out_ptr,
+		.max_out = size_out,
+		.actual_out = &actual_out,
+		.da = da,
+		.sz = sz,
+		.count = count,
+		.depthwise = 0,
+	};
+
 	switch (req->cmd) {
 	case APU_CMD_INFO:
 		res = handle_cmd_info(out_ptr, size_out, &actual_out);
@@ -1609,22 +1764,24 @@ void apu_handle_rpmsg(uint32_t src, uint32_t dst, const void *data, uint16_t len
 		}
 		break;
 	case APU_CMD_GEMM_I8:
-		res = handle_cmd_gemm_i8(in_ptr, size_in, out_ptr, size_out, &actual_out, da, count);
+		res = (uint16_t)apu_call_on_stack(APU_TCM_STACK_TOP, tramp_gemm_i8, &ctx);
 		break;
 	case APU_CMD_GEMM_F32:
 		res = handle_cmd_gemm_f32(in_ptr, size_in, out_ptr, size_out, &actual_out, da, count);
 		break;
 	case APU_CMD_CONV2D_I8:
-		res = handle_cmd_conv2d_i8(in_ptr, size_in, out_ptr, size_out, &actual_out, da, count, 0);
+		ctx.depthwise = 0;
+		res = (uint16_t)apu_call_on_stack(APU_TCM_STACK_TOP, tramp_conv2d_i8, &ctx);
 		break;
 	case APU_CMD_DEPTHWISE_CONV2D_I8:
-		res = handle_cmd_conv2d_i8(in_ptr, size_in, out_ptr, size_out, &actual_out, da, count, 1);
+		ctx.depthwise = 1;
+		res = (uint16_t)apu_call_on_stack(APU_TCM_STACK_TOP, tramp_conv2d_i8, &ctx);
 		break;
 	case APU_CMD_VEC_OP_F32:
 		res = handle_cmd_vec_f32(in_ptr, size_in, out_ptr, size_out, &actual_out, da, count);
 		break;
 	case APU_CMD_EXEC_GRAPH:
-		res = handle_cmd_exec_graph(in_ptr, size_in, out_ptr, size_out, &actual_out, da, sz, count);
+		res = (uint16_t)apu_call_on_stack(APU_TCM_STACK_TOP, tramp_exec_graph, &ctx);
 		break;
 	default:
 		res = 95;

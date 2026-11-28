@@ -19,9 +19,9 @@ Open-source bare-metal Xtensa LX7 Vision P6 (`MVPU6_0226`) firmware, Linux 6.18 
   - 16-entry foreground MPU (`MPUENB = 0x0000f000`) programmed monotonically with `MEMCTL = 0x00fc0000` (L1 I-Cache ways enabled on `[SRAM_BASE + 0x1000, SRAM_BASE + 0x200000)`; D-Cache ways disabled so `.resource_table`, vrings, `vdev0buffer`, `trace0`, GEM buffers, and local TCM stay 100% coherent without manual D-Cache maintenance).
 - **256 KiB 1-Cycle Local TCM (`0x7ff00000..0x7ff3ffff`)**:
   - Verified on live silicon (`TCM 256rd_cyc`: `61,332` uncached -> `2,303` cycles with L1 I-Cache active).
-  - Used for `GEMM_I8` (with outer-N `B`-tile hoisting when `k <= 256` and `x2`-unrolled `tcm_dot_2x2` `mul16s` micro-kernel), `CONV2D_I8` (up to `32` pixels batched in TCM via `bp_max`), `DEPTHWISE_CONV2D_I8`, and `GEMM_F32`.
+  - Lower 120 KiB (`0x7ff00000..0x7ff1dfff`) holds operand/accumulator tiles for `GEMM_I8` (`TM=32, TN=32, TK=256`, unroll-4 `tcm_dot_2x2`, outlined register-only `requant_one_i8_clamp`), `CONV2D_I8`, `DEPTHWISE_CONV2D_I8` (with interior `3×3` channel fast path), and `GEMM_F32`; `0x7ff1e000..0x7ff1ffff` provides an 8 KiB **1-cycle TCM stack** (`apu_call_on_stack`); upper 128 KiB (`0x7ff20000..0x7ff3ffff`) hosts `APU_GRAPH_FLAG_TCM_PINGPONG` activation buffers (`<= 64 KiB`).
 - **Batched Graph Engine (`APU_CMD_EXEC_GRAPH` `0x15U`)**:
-  - Executes multi-layer INT8 neural networks in a single Virtio RPMsg round-trip (`GEMM_I8`, `CONV2D_I8`, `DEPTHWISE_CONV2D_I8`, `AVGPOOL_I8`, `SHIFT_CONCAT_I8`) using persistent IOMMU-mapped DMA buffers (`APUBuffer` / `mtk_apu_bo_t`).
+  - Executes multi-layer INT8 neural networks in a single Virtio RPMsg round-trip (`GEMM_I8`, `CONV2D_I8`, `DEPTHWISE_CONV2D_I8`, `AVGPOOL_I8`, `SHIFT_CONCAT_I8`) using persistent IOMMU-mapped DMA buffers (`APUBuffer` / `mtk_apu_bo_t`) with optional TCM ping-pong.
   - Supports exact TFLite per-channel Q31 fixed-point requantization (`APU_GEMM_FLAG_PER_CHANNEL`) and in-place streaming ring-buffer updates (`SHIFT_CONCAT_I8`).
 - **Linux DRM / IOMMU Integration (`/dev/dri/renderD129`)**:
   - Forward-ported BayLibre `drm/apu` (`apu-drm`, GEM DMA allocations mapped into shared M4U IOVA range `0x70000000..0x7effffff`) and `mtk_apu_rproc`.
@@ -39,7 +39,8 @@ Open-source bare-metal Xtensa LX7 Vision P6 (`MVPU6_0226`) firmware, Linux 6.18 
 | `mtk-apu-test` concurrent dual-core batch | 1,936.44 ms *(3,660 ms w/o `mull`)* | **96–112 ms** | All checks pass |
 | `bench_nn.py` 8x 3-layer CNN+MLP (406k MACs/frame) | — | **639.79 ms (1C) -> 333.29 ms (2C), 9.75 MOPS (1.92x)** | Bit-exact INT8, `softmax max_err = 1.49e-09` |
 | **VP6 Core 0 `microWakeWord` (`alexa.tflite`, 30 ms chunk)** | — (host `openWakeWord`: `34.5%` CPU) | **~3.1M cyc / 9.1–11.6 ms/chunk (~0.33x RT), `wakeword` container `0.00%` CPU** | Bit-exact (`max_abs_qdiff = 0`), Alexa `0.9998–1.0000` vs neg `0.0003–0.0013` |
-| **VP6 Core 1 `person_detect.tflite` (MobileNetV1 INT8 96x96)** | `~860 ms` (per-layer RPMsg) | **~395M cyc / ~755 ms** (`1` batched `EXEC_GRAPH` RPMsg) | Bit-exact TFLite: `person.bmp = 0.9408`, `no_person.bmp = 0.2711` |
+| **VP6 Core 1 `person_detect.tflite` (MobileNetV1 INT8 96x96)** | `~395M cyc / ~755 ms` *(prior DRAM-stack graph)* | **82.1M cyc / 156.3 ms** (`TCM_PINGPONG` + TCM stack, **`4.81x`**) | Bit-exact TFLite: `person.bmp = 0.9408`, `no_person.bmp = 0.2711` |
+| **VP6 Core 1 `VP6SpatialDepthNetRGB` (`96x96x3 -> 12x12x5` INT8)** | — | **45.8M cyc / 87.2 ms (`10.78 FPS`)** (`TCM_PINGPONG`) | Bit-exact (`max_abs_qdiff = 0`), `F1 = 0.9825`, `zone_acc = 94.5%` |
 
 ---
 
@@ -48,14 +49,16 @@ Open-source bare-metal Xtensa LX7 Vision P6 (`MVPU6_0226`) firmware, Linux 6.18 
 - `firmware/` — Bare-metal Xtensa LX7 firmware (`start.S`, `linker.ld.in`, `mpu.c`, `virtio_rpmsg.c`, `rsc_table.c`, `ops.c`, `trace.c`, `main.c`) producing `apu0.elf` and `apu1.elf`.
 - `kernel/` — Linux 6.18 `mtk_apu_rproc.c`, `drm_apu/`, and `gen_patches.py` (which exports patches `0006`–`0009` into `mt8183-isp50-port/patches/`).
 - `userspace/` — C library `libmtk_apu.so`, `mtk-apu-test`, Python `ctypes` wrapper (`mtk_apu.py`), and 3-layer INT8 CNN+MLP benchmark (`bench_nn.py`).
-- `daemons/` — Production Home Assistant Edge-AI stack:
+- `daemons/` — Production Home Assistant Edge-AI & Voice-First stack:
   - `vp6_microwakeword.py` & `micro_fe_wrap.c` — Native ESPHome `microWakeWord` v2 (`alexa.tflite`) on VP6 Core 0 + TFLM `libmicro_frontend.so` (`rhasspy/pymicro-features`).
-  - `vp6_vad_proxy.py` — Wyoming wake/VAD server on `:10401` running native VP6 Core 0 `microWakeWord` by default (`--mode auto|mww|vad-proxy`), with automatic hot-standby failover to `:10400` (`wyoming-openwakeword`), live PCM RMS telemetry, clean `SIGTERM` shutdown, and MQTT LWT/Discovery.
-  - `vp6_tflite_runner.py`, `v4l2_cam.c`, & `vp6_proximity.py` — Persistent `V4L2Cam` (`/dev/video1` `ov02a10` + ALS closed-loop exposure) feeding batched `person_detect.tflite` on VP6 Core 1, driving `ha-shell` Far StandBy <-> Interactive Bento over D-Bus and MQTT visual-presence entities.
+  - `vp6_vad_proxy.py` — Wyoming wake/VAD server on `:10401` running native VP6 Core 0 `microWakeWord` by default (`--mode auto|mww|vad-proxy`), with automatic hot-standby failover to `:10400` (`wyoming-openwakeword`), atomic `/run/user/10000/vp6-vad.json` state, and MQTT LWT/Discovery.
+  - `vp6_tflite_runner.py`, `v4l2_cam.c`, & `vp6_proximity.py` — Persistent `V4L2Cam` (`/dev/video1` `ov02a10` **10-bit `MBRA` `RGGB`** + ARM64 NEON + highlight-excluded ALS-anchored AWB + sRGB/LSC/CLAHE + adaptive `VBLANK`/50–60 Hz anti-banding + upright `0°` / accelerometer auto-rotation), event-driven burst confirmation (`~463 ms`), `/run/user/10000/vp6-sensors.json` snapshot, optional `--spatial-model`, and `ha-shell` Far StandBy <-> Interactive Bento D-Bus control.
+  - `earcon_engine.py` — Preloaded RAM WAV player & PID-targeted `< 15 ms` barge-in helper powering `kukui-display-agent` (`GET /voice/context`, `POST /voice/cue`, `POST /voice/action`).
   - `mqtt_lite.py` — Zero-dependency MQTT 3.1.1 client with LWT, keepalive, and reconnect callbacks.
   - `ha_health.py` — Unified appliance health checker (`--json`, systemd system/user failed units, 5 Docker containers `RestartPolicy=always`, VP6 remoteproc + `iommu` fault check, TCP ports, EC charge limit `60%–75%`, `/boot` `ro` mount, HA HTTP `200`).
-  - `test_daemons.py` & `Makefile` — Automated verification suite and shared-library build rules (`libv4l2_cam.so`, `libmicro_frontend.so`).
-  - `models/` — `alexa.tflite`, `alexa.json`, `person_detect.tflite`, `person.bmp`, `no_person.bmp`.
+  - `test_daemons.py` & `Makefile` — Automated acceptance suite and shared-library build rules (`libv4l2_cam.so`, `libmicro_frontend.so`).
+  - `models/` — `alexa.tflite`, `alexa.json`, `person_detect.tflite`, `person.bmp`, `no_person.bmp`, `vp6_multitask_rgb_model.json`, `vp6_multitask_rgb_weights.bin`.
+- `tools/presence_eval/` — Apple Silicon MPS multi-task training & live silicon benchmarking scripts (`train_multitask_vp6.py`, `train_multitask_rgb_vp6.py`, `bench_multitask_vp6.py`, `bench_multitask_rgb_vp6.py`, `gen_synth_dataset.py`, `eval_presence.py`, `tflite_int8_sim.py`).
 - `systemd/` — System units/scripts (`mtk-apu-ctl`, `mtk-apu.service`, `kukui-charge-limit`, `kukui-charge-limit.service`, `nftables-inet-filter.nft`, `nftables-no-global-flush.conf`) and user units/drop-ins (`vp6-vad-proxy.service`, `vp6-proximity.service`, `wyoming-satellite-vp6-vad.conf`, `kukui-display-agent-reliability.conf`).
 
 ---
