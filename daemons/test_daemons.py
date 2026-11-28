@@ -19,7 +19,14 @@ import urllib.request
 from earcon_engine import compute_adaptive_scale
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
 from vp6_microwakeword import VP6MicroWakeWord
-from vp6_proximity import DEFAULT_VIDEO_DEV, V4L2Cam, quantize_exposure, seed_exposure_from_lux
+from vp6_proximity import (
+    DEFAULT_VIDEO_DEV,
+    DisplayStandbyBridge,
+    V4L2Cam,
+    fit_vblank_for_exposure,
+    quantize_exposure,
+    seed_exposure_from_lux,
+)
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
 from vp6_vad_proxy import VP6AudioVAD, WyomingVADProxyServer, _encode_wyoming_frame, _read_wyoming_frame
 
@@ -120,6 +127,7 @@ def test_proximity_core1() -> None:
             gray_live, mean_luma, p50_luma, p98_luma = cam.grab_gray96_stats(rotate_deg=0, wait_fresh=False)
             cap_ms = (time.monotonic() - t0) * 1000.0
             assert len(gray_live) == 96 * 96
+            assert cam.motion_mad(gray_live, gray_live) == 0.0
             assert 0.0 <= p50_luma <= p98_luma <= 255.0
             is10, awb_r, awb_b = cam.get_info()
             assert is10 is True, "Expected 10-bit MBRA mode"
@@ -480,18 +488,39 @@ def test_microwakeword_core0() -> None:
 
 
 def test_ae_and_earcon_logic() -> None:
-    print("=== Testing Exposure-First Anti-Banding & Adaptive Earcon Logic ===")
+    print("=== Testing Exposure-First Anti-Banding, DisplayStandbyBridge Cache & Adaptive Earcon Logic ===")
     assert quantize_exposure(1386, 3196, 50) == 1250
     assert quantize_exposure(4167, 7196, 50) == 4167
     assert quantize_exposure(200, 3196, 50) == 200
+    assert fit_vblank_for_exposure(1250) == 1200
+    assert fit_vblank_for_exposure(4167) == 3072
     vb_dim, exp_dim, _ = seed_exposure_from_lux(5.0, 50)
-    assert vb_dim == 6000 and exp_dim >= 4167
+    assert exp_dim >= 4167 and 2900 <= vb_dim <= 6000 and (1200 + vb_dim - 4) >= exp_dim
     vb_day, exp_day, _ = seed_exposure_from_lux(100.0, 50)
-    assert vb_day == 2000 and exp_day <= 3196
+    assert vb_day <= 2000 and (1200 + vb_day - 4) >= exp_day
+    # Verify non-blocking cached DisplayStandbyBridge wake path
+    calls: list[tuple[str, bool]] = []
+
+    class _FakeIface:
+        def GetActive(self):
+            calls.append(("GetActive", True))
+            return True
+
+        def SetActive(self, active, ignore_reply=False):
+            calls.append(("SetActive", bool(active), bool(ignore_reply)))
+
+    bridge = DisplayStandbyBridge(enabled=True)
+    bridge._iface = _FakeIface()
+    assert bridge.refresh_standby_cache(max_age_s=5.0) is True
+    assert bridge.wake_from_standby() is True
+    assert calls == [("GetActive", True), ("SetActive", False, True)]
+    # Subsequent call while awake uses cache without extra D-Bus round-trip
+    assert bridge.wake_from_standby() is False
+    assert len(calls) == 2
     assert compute_adaptive_scale(1.0, {"proximity_zone": "near", "als_lux": 5.0}, {"ambient_rms": 40.0}, is_night=True) == 0.8
     assert compute_adaptive_scale(0.8, {"proximity_zone": "far", "als_lux": 100.0}, {"ambient_rms": 350.0}, is_night=False) == 0.88
     assert 0.05 <= compute_adaptive_scale(0.01, None, None, is_night=True) <= 1.0
-    print("  [PASS] AE quantization, adaptive VBLANK seeding, and adaptive earcon scaling")
+    print("  [PASS] AE quantization, tight VBLANK, cached D-Bus bridge, and adaptive earcon scaling")
 
 
 def test_voice_control_api() -> None:

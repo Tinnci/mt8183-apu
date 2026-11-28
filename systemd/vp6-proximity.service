@@ -5,6 +5,7 @@ Wants=pipewire.service
 StartLimitIntervalSec=0
 
 [Service]
+CPUAffinity=4-7
 ExecStart=/usr/bin/python3 /opt/mtk-apu/vp6_proximity.py
 Restart=always
 RestartSec=5

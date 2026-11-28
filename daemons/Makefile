@@ -2,7 +2,7 @@ CC ?= gcc
 CXX ?= g++
 PYMICRO_DIR ?= /tmp/pymicro-features
 
-CFLAGS ?= -O2 -Wall -Wextra -Werror -fPIC
+CFLAGS ?= -O3 -Wall -Wextra -Werror -fPIC
 CXXFLAGS ?= -O2 -fPIC -DFIXED_POINT=16 -I$(PYMICRO_DIR) -I$(PYMICRO_DIR)/kissfft
 
 MF_LIB_DIR := $(PYMICRO_DIR)/tensorflow/lite/experimental/microfrontend/lib

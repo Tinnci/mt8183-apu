@@ -396,6 +396,119 @@ static void apply_clahe_96x96(uint8_t *img)
 	memcpy(img, out_tmp, sizeof(out_tmp));
 }
 
+static inline void finish_bayer_pixel(v4l2_cam_t *cam, int ox, int oy,
+				      uint32_t acc_r, uint32_t acc_g, uint32_t acc_b,
+				      uint32_t n_quads, int is_10bit, int use_isp,
+				      int bl12, int denom12, int grid_w, int grid_h,
+				      uint8_t *dst, int dw, int dh, int is_rgb, int rot,
+				      int roi_x0, int roi_x1, int roi_y0, int roi_y1,
+				      uint64_t *frame_r_sum, uint64_t *frame_g_sum,
+				      uint64_t *frame_b_sum, uint32_t *awb_pix,
+				      uint64_t *roi_sum, uint32_t *roi_cnt, uint32_t *roi_hist)
+{
+	int dx, dy;
+	if (rot == 90) {
+		dx = (dw - 1) - oy;
+		dy = ox;
+	} else if (rot == 180) {
+		dx = (dw - 1) - ox;
+		dy = (dh - 1) - oy;
+	} else if (rot == 270) {
+		dx = oy;
+		dy = (dh - 1) - ox;
+	} else {
+		dx = ox;
+		dy = oy;
+	}
+
+	uint8_t val = 0;
+	if (n_quads > 0U) {
+		int r_lin = is_10bit
+			? ((int)((acc_r << 2) / n_quads) - bl12)
+			: ((int)((acc_r << 4) / n_quads) - bl12);
+		int g_lin = is_10bit
+			? ((int)((acc_g << 1) / n_quads) - bl12)
+			: ((int)((acc_g << 3) / n_quads) - bl12);
+		int b_lin = is_10bit
+			? ((int)((acc_b << 2) / n_quads) - bl12)
+			: ((int)((acc_b << 4) / n_quads) - bl12);
+		if (r_lin < 0) r_lin = 0;
+		if (g_lin < 0) g_lin = 0;
+		if (b_lin < 0) b_lin = 0;
+
+		/* Highlight- & shadow-excluded Gray-World accumulation */
+		if (g_lin > 220 && g_lin < 3600) {
+			*frame_r_sum += (uint64_t)r_lin;
+			*frame_g_sum += (uint64_t)g_lin;
+			*frame_b_sum += (uint64_t)b_lin;
+			(*awb_pix)++;
+		}
+
+		int r12 = (r_lin * (int)cam->awb_r_q8) >> 8;
+		int g12 = g_lin;
+		int b12 = (b_lin * (int)cam->awb_b_q8) >> 8;
+
+		if (is_rgb) {
+			r12 = (r12 * 4095) / denom12;
+			g12 = (g12 * 4095) / denom12;
+			b12 = (b12 * 4095) / denom12;
+			if (grid_w == 96 && grid_h == 96) {
+				int lsc = (int)cam->lsc_lut[oy * 96 + ox];
+				r12 = (r12 * lsc) >> 8;
+				g12 = (g12 * lsc) >> 8;
+				b12 = (b12 * lsc) >> 8;
+			}
+			int rc = (287 * r12 - 15 * g12 - 16 * b12) >> 8;
+			int gc = (-15 * r12 + 287 * g12 - 16 * b12) >> 8;
+			int bc = (-16 * r12 - 15 * g12 + 287 * b12) >> 8;
+			if (rc < 0) rc = 0;
+			if (rc > 4095) rc = 4095;
+			if (gc < 0) gc = 0;
+			if (gc > 4095) gc = 4095;
+			if (bc < 0) bc = 0;
+			if (bc > 4095) bc = 4095;
+			uint8_t rv = cam->srgb_lut[rc];
+			uint8_t gv = cam->srgb_lut[gc];
+			uint8_t bv = cam->srgb_lut[bc];
+			size_t p_off = ((size_t)dy * (size_t)dw + (size_t)dx) * 3U;
+			dst[p_off + 0U] = rv;
+			dst[p_off + 1U] = gv;
+			dst[p_off + 2U] = bv;
+			val = (uint8_t)((77U * rv + 150U * gv + 29U * bv) >> 8);
+		} else {
+			if (use_isp) {
+				int y12 = (77 * r12 + 150 * g12 + 29 * b12) >> 8;
+				y12 = (y12 * 4095) / denom12;
+				if (grid_w == 96 && grid_h == 96)
+					y12 = (y12 * (int)cam->lsc_lut[oy * 96 + ox]) >> 8;
+				if (y12 < 0) y12 = 0;
+				if (y12 > 4095) y12 = 4095;
+				val = cam->srgb_lut[y12];
+			} else {
+				int lin = (r_lin + 2 * g_lin + b_lin) >> 2;
+				int v8 = (lin * 255) / denom12;
+				if (v8 < 0) v8 = 0;
+				if (v8 > 255) v8 = 255;
+				val = (uint8_t)v8;
+			}
+			dst[dy * dw + dx] = val;
+		}
+	} else if (is_rgb) {
+		size_t p_off = ((size_t)dy * (size_t)dw + (size_t)dx) * 3U;
+		dst[p_off + 0U] = 0;
+		dst[p_off + 1U] = 0;
+		dst[p_off + 2U] = 0;
+	} else {
+		dst[dy * dw + dx] = 0;
+	}
+
+	if (oy >= roi_y0 && oy < roi_y1 && ox >= roi_x0 && ox < roi_x1) {
+		*roi_sum += val;
+		(*roi_cnt)++;
+		roi_hist[val]++;
+	}
+}
+
 static void downsample_bayer_common(v4l2_cam_t *cam, const uint8_t *src,
 				    uint32_t sw, uint32_t sh, uint32_t stride,
 				    uint8_t *dst, int dw, int dh, int is_rgb, int rot_in,
@@ -438,6 +551,122 @@ static void downsample_bayer_common(v4l2_cam_t *cam, const uint8_t *src,
 	int denom12 = 4095 - bl12;
 	if (denom12 < 1)
 		denom12 = 1;
+
+	if (grid_w > 0 && grid_w <= 640) {
+		uint32_t sx0_arr[640], sx1_arr[640];
+		uint32_t base_x = sw;
+		uint32_t end_x = 0;
+
+		for (int ox = 0; ox < grid_w; ox++) {
+			uint32_t sx0 = crop_x0 + (uint32_t)((ox * (uint64_t)crop_w) / (uint32_t)grid_w);
+			uint32_t sx1 = crop_x0 + (uint32_t)(((ox + 1) * (uint64_t)crop_w) / (uint32_t)grid_w);
+			if (is_10bit) {
+				sx0 &= ~3U;
+				sx1 = (sx1 + 3U) & ~3U;
+				if (sx1 > (sw & ~3U)) sx1 = sw & ~3U;
+				if (sx1 <= sx0 && sx0 + 4U <= sw) sx1 = sx0 + 4U;
+			} else {
+				sx0 &= ~1U;
+				sx1 &= ~1U;
+				if (sx1 <= sx0) sx1 = sx0 + 2U;
+				if (sx1 > sw) sx1 = sw & ~1U;
+			}
+			sx0_arr[ox] = sx0;
+			sx1_arr[ox] = sx1;
+			if (sx0 < base_x) base_x = sx0;
+			if (sx1 > end_x) end_x = sx1;
+		}
+
+		size_t base_bo = is_10bit ? (((size_t)base_x >> 2) * 5U) : (size_t)base_x;
+		size_t copy_len = (end_x >= base_x)
+			? (is_10bit ? (((size_t)(end_x - base_x) >> 2) * 5U) : (size_t)(end_x - base_x))
+			: 0U;
+
+		if (copy_len > 0U && copy_len <= 2048U) {
+			uint32_t acc_r[640], acc_g[640], acc_b[640], nq[640];
+			_Alignas(64) uint8_t row0_buf[2048];
+			_Alignas(64) uint8_t row1_buf[2048];
+
+			for (int oy = 0; oy < grid_h; oy++) {
+				uint32_t sy0 = (crop_y0 + (uint32_t)((oy * (uint64_t)crop_h) / (uint32_t)grid_h)) & ~1U;
+				uint32_t sy1 = (crop_y0 + (uint32_t)(((oy + 1) * (uint64_t)crop_h) / (uint32_t)grid_h)) & ~1U;
+				if (sy1 <= sy0) sy1 = sy0 + 2U;
+				if (sy1 > sh) sy1 = sh & ~1U;
+				uint32_t bin_h = (sy1 > sy0) ? (sy1 - sy0) : 0U;
+				uint32_t y_step = (bin_h >= 12U) ? 6U : ((bin_h >= 6U) ? 4U : 2U);
+				uint32_t y_start = (bin_h >= 12U) ? (sy0 + 2U) : sy0;
+				if (y_start + 1U >= sy1) y_start = sy0;
+
+				memset(acc_r, 0, (size_t)grid_w * sizeof(uint32_t));
+				memset(acc_g, 0, (size_t)grid_w * sizeof(uint32_t));
+				memset(acc_b, 0, (size_t)grid_w * sizeof(uint32_t));
+				memset(nq, 0, (size_t)grid_w * sizeof(uint32_t));
+
+				for (uint32_t y = y_start; y + 1U < sy1; y += y_step) {
+					/* Burst-copy WC/uncached DMA scanlines into L1 stack buffers */
+					memcpy(row0_buf, src + (size_t)y * stride + base_bo, copy_len);
+					memcpy(row1_buf, src + (size_t)(y + 1U) * stride + base_bo, copy_len);
+
+					for (int ox = 0; ox < grid_w; ox++) {
+						uint32_t xs = sx0_arr[ox];
+						uint32_t xe = sx1_arr[ox];
+						if (is_10bit) {
+							for (uint32_t x = xs; x + 3U < xe; x += 4U) {
+								size_t bo = ((size_t)(x - base_x) >> 2) * 5U;
+								uint32_t w0, w1;
+								memcpy(&w0, row0_buf + bo, 4);
+								memcpy(&w1, row1_buf + bo, 4);
+								uint64_t v0 = (uint64_t)w0 | ((uint64_t)row0_buf[bo + 4] << 32);
+								uint64_t v1 = (uint64_t)w1 | ((uint64_t)row1_buf[bo + 4] << 32);
+								uint32_t r_p0 = (uint32_t)(v0 & 0x3FFU);
+								uint32_t r_p1 = (uint32_t)((v0 >> 10) & 0x3FFU);
+								uint32_t r_p2 = (uint32_t)((v0 >> 20) & 0x3FFU);
+								uint32_t r_p3 = (uint32_t)((v0 >> 30) & 0x3FFU);
+								uint32_t b_p0 = (uint32_t)(v1 & 0x3FFU);
+								uint32_t b_p1 = (uint32_t)((v1 >> 10) & 0x3FFU);
+								uint32_t b_p2 = (uint32_t)((v1 >> 20) & 0x3FFU);
+								uint32_t b_p3 = (uint32_t)((v1 >> 30) & 0x3FFU);
+								acc_r[ox] += r_p0 + r_p2;
+								acc_g[ox] += r_p1 + r_p3 + b_p0 + b_p2;
+								acc_b[ox] += b_p1 + b_p3;
+								nq[ox] += 2U;
+							}
+						} else {
+							const uint8_t *r0 = row0_buf + (size_t)(xs - base_x);
+							const uint8_t *r1 = row1_buf + (size_t)(xs - base_x);
+							uint32_t len = xe - xs;
+							uint32_t k = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+							for (; k + 31U < len; k += 32U) {
+								uint8x16x2_t a0 = vld2q_u8(r0 + k);
+								uint8x16x2_t a1 = vld2q_u8(r1 + k);
+								acc_r[ox] += vaddlvq_u8(a0.val[0]);
+								acc_g[ox] += (uint32_t)vaddlvq_u8(a0.val[1]) + (uint32_t)vaddlvq_u8(a1.val[0]);
+								acc_b[ox] += vaddlvq_u8(a1.val[1]);
+								nq[ox] += 16U;
+							}
+#endif
+							for (; k + 1U < len; k += 2U) {
+								acc_r[ox] += (uint32_t)r0[k];
+								acc_g[ox] += (uint32_t)r0[k + 1U] + (uint32_t)r1[k];
+								acc_b[ox] += (uint32_t)r1[k + 1U];
+								nq[ox]++;
+							}
+						}
+					}
+				}
+
+				for (int ox = 0; ox < grid_w; ox++) {
+					finish_bayer_pixel(cam, ox, oy, acc_r[ox], acc_g[ox], acc_b[ox], nq[ox],
+							   is_10bit, use_isp, bl12, denom12, grid_w, grid_h,
+							   dst, dw, dh, is_rgb, rot, roi_x0, roi_x1, roi_y0, roi_y1,
+							   &frame_r_sum, &frame_g_sum, &frame_b_sum, &awb_pix,
+							   &roi_sum, &roi_cnt, roi_hist);
+				}
+			}
+			goto post_downsample;
+		}
+	}
 
 	for (int oy = 0; oy < grid_h; oy++) {
 		uint32_t sy0 = (crop_y0 + (uint32_t)((oy * (uint64_t)crop_h) / (uint32_t)grid_h)) & ~1U;
@@ -507,109 +736,15 @@ static void downsample_bayer_common(v4l2_cam_t *cam, const uint8_t *src,
 				}
 			}
 
-			int dx, dy;
-			if (rot == 90) {
-				dx = (dw - 1) - oy;
-				dy = ox;
-			} else if (rot == 180) {
-				dx = (dw - 1) - ox;
-				dy = (dh - 1) - oy;
-			} else if (rot == 270) {
-				dx = oy;
-				dy = (dh - 1) - ox;
-			} else {
-				dx = ox;
-				dy = oy;
-			}
-
-			uint8_t val = 0;
-			if (n_quads > 0U) {
-				int r_lin = is_10bit
-					? ((int)((acc_r << 2) / n_quads) - bl12)
-					: ((int)((acc_r << 4) / n_quads) - bl12);
-				int g_lin = is_10bit
-					? ((int)((acc_g << 1) / n_quads) - bl12)
-					: ((int)((acc_g << 3) / n_quads) - bl12);
-				int b_lin = is_10bit
-					? ((int)((acc_b << 2) / n_quads) - bl12)
-					: ((int)((acc_b << 4) / n_quads) - bl12);
-				if (r_lin < 0) r_lin = 0;
-				if (g_lin < 0) g_lin = 0;
-				if (b_lin < 0) b_lin = 0;
-
-				/* Highlight- & shadow-excluded Gray-World accumulation */
-				if (g_lin > 220 && g_lin < 3600) {
-					frame_r_sum += (uint64_t)r_lin;
-					frame_g_sum += (uint64_t)g_lin;
-					frame_b_sum += (uint64_t)b_lin;
-					awb_pix++;
-				}
-
-				int r12 = (r_lin * (int)cam->awb_r_q8) >> 8;
-				int g12 = g_lin;
-				int b12 = (b_lin * (int)cam->awb_b_q8) >> 8;
-
-				if (is_rgb) {
-					r12 = (r12 * 4095) / denom12;
-					g12 = (g12 * 4095) / denom12;
-					b12 = (b12 * 4095) / denom12;
-					if (grid_w == 96 && grid_h == 96) {
-						int lsc = (int)cam->lsc_lut[oy * 96 + ox];
-						r12 = (r12 * lsc) >> 8;
-						g12 = (g12 * lsc) >> 8;
-						b12 = (b12 * lsc) >> 8;
-					}
-					int rc = (287 * r12 - 15 * g12 - 16 * b12) >> 8;
-					int gc = (-15 * r12 + 287 * g12 - 16 * b12) >> 8;
-					int bc = (-16 * r12 - 15 * g12 + 287 * b12) >> 8;
-					if (rc < 0) rc = 0;
-					if (rc > 4095) rc = 4095;
-					if (gc < 0) gc = 0;
-					if (gc > 4095) gc = 4095;
-					if (bc < 0) bc = 0;
-					if (bc > 4095) bc = 4095;
-					uint8_t rv = cam->srgb_lut[rc];
-					uint8_t gv = cam->srgb_lut[gc];
-					uint8_t bv = cam->srgb_lut[bc];
-					size_t p_off = ((size_t)dy * (size_t)dw + (size_t)dx) * 3U;
-					dst[p_off + 0U] = rv;
-					dst[p_off + 1U] = gv;
-					dst[p_off + 2U] = bv;
-					val = (uint8_t)((77U * rv + 150U * gv + 29U * bv) >> 8);
-				} else {
-					if (use_isp) {
-						int y12 = (77 * r12 + 150 * g12 + 29 * b12) >> 8;
-						y12 = (y12 * 4095) / denom12;
-						if (grid_w == 96 && grid_h == 96)
-							y12 = (y12 * (int)cam->lsc_lut[oy * 96 + ox]) >> 8;
-						if (y12 < 0) y12 = 0;
-						if (y12 > 4095) y12 = 4095;
-						val = cam->srgb_lut[y12];
-					} else {
-						int lin = (r_lin + 2 * g_lin + b_lin) >> 2;
-						int v8 = (lin * 255) / denom12;
-						if (v8 < 0) v8 = 0;
-						if (v8 > 255) v8 = 255;
-						val = (uint8_t)v8;
-					}
-					dst[dy * dw + dx] = val;
-				}
-			} else if (is_rgb) {
-				size_t p_off = ((size_t)dy * (size_t)dw + (size_t)dx) * 3U;
-				dst[p_off + 0U] = 0;
-				dst[p_off + 1U] = 0;
-				dst[p_off + 2U] = 0;
-			} else {
-				dst[dy * dw + dx] = 0;
-			}
-
-			if (oy >= roi_y0 && oy < roi_y1 && ox >= roi_x0 && ox < roi_x1) {
-				roi_sum += val;
-				roi_cnt++;
-				roi_hist[val]++;
-			}
+			finish_bayer_pixel(cam, ox, oy, acc_r, acc_g, acc_b, n_quads,
+					   is_10bit, use_isp, bl12, denom12, grid_w, grid_h,
+					   dst, dw, dh, is_rgb, rot, roi_x0, roi_x1, roi_y0, roi_y1,
+					   &frame_r_sum, &frame_g_sum, &frame_b_sum, &awb_pix,
+					   &roi_sum, &roi_cnt, roi_hist);
 		}
 	}
+
+post_downsample:
 
 	/* Highlight-excluded + ALS-anchored Gray-World AWB (75% prev + 18% GW + 7% ALS) */
 	uint32_t als_r = 302U, als_b = 320U;
@@ -690,7 +825,7 @@ static int grab_common(v4l2_cam_t *cam, uint8_t *out, int out_w, int out_h,
 		if (xioctl(cam->vfd, VIDIOC_DQBUF, &buf) < 0)
 			break;
 
-		if (!wait_fresh && (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))) {
+		if (!wait_fresh && (drained + 1 >= cam->nbufs || poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))) {
 			downsample_bayer_common(cam, (const uint8_t *)cam->bufs[buf.index].start,
 						cam->width, cam->height, cam->stride,
 						out, out_w, out_h, is_rgb, rotate_deg,
@@ -751,6 +886,31 @@ int v4l2_cam_grab_gray(v4l2_cam_t *cam, uint8_t *out, int out_w, int out_h,
 {
 	return grab_common(cam, out, out_w, out_h, 0, rotate_180, wait_fresh,
 			   mean_luma_out, NULL, NULL);
+}
+
+float v4l2_cam_motion_mad(const uint8_t *a, const uint8_t *b, int n)
+{
+	if (!a || !b || n <= 0)
+		return 0.0f;
+
+	uint64_t sum = 0;
+	int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	uint32x4_t acc32 = vdupq_n_u32(0);
+	for (; i + 15 < n; i += 16) {
+		uint8x16_t va = vld1q_u8(a + i);
+		uint8x16_t vb = vld1q_u8(b + i);
+		uint8x16_t diff = vabdq_u8(va, vb);
+		uint16x8_t p16 = vpaddlq_u8(diff);
+		acc32 = vpadalq_u16(acc32, p16);
+	}
+	sum += (uint64_t)vaddvq_u32(acc32);
+#endif
+	for (; i < n; i++) {
+		int d = (int)a[i] - (int)b[i];
+		sum += (uint64_t)(d < 0 ? -d : d);
+	}
+	return (float)sum / (float)n;
 }
 
 void v4l2_cam_close(v4l2_cam_t *cam)

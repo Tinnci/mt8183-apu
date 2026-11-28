@@ -121,21 +121,32 @@ def quantize_exposure(exp: int, max_exp: int, mains_hz: int = 50) -> int:
     return max(4, min(max_exp, exp))
 
 
+def fit_vblank_for_exposure(exp: int, min_vblank: int = 1200, max_vblank: int = 6000) -> int:
+    """Fit VBLANK tightly to exposure (+68 line margin, 64-line steps) to minimize frame period."""
+    need = exp - 1200 + 68
+    if need <= min_vblank:
+        return min_vblank
+    aligned = ((need + 63) // 64) * 64
+    return max(min_vblank, min(max_vblank, aligned))
+
+
 def seed_exposure_from_lux(lux: Optional[float], mains_hz: int = 50) -> tuple[int, int, int]:
     """Return initial ov02a10 (vblank, exposure [4..7196], analogue_gain [16..248]) for lux."""
     if lux is None:
-        return 2000, quantize_exposure(1250, 3196, mains_hz), 64
-    if lux < 3.0:
-        return 6000, quantize_exposure(6250, 7196, mains_hz), 160
-    if lux < 15.0:
-        return 6000, quantize_exposure(4167, 7196, mains_hz), 64
-    if lux < 50.0:
-        return 2000, quantize_exposure(2500, 3196, mains_hz), 64
-    if lux < 150.0:
-        return 2000, quantize_exposure(1250, 3196, mains_hz), 48
-    if lux < 400.0:
-        return 2000, quantize_exposure(833, 3196, mains_hz), 32
-    return 2000, quantize_exposure(417, 3196, mains_hz), 24
+        exp, gain = quantize_exposure(1250, 3196, mains_hz), 64
+    elif lux < 3.0:
+        exp, gain = quantize_exposure(6250, 7196, mains_hz), 160
+    elif lux < 15.0:
+        exp, gain = quantize_exposure(4167, 7196, mains_hz), 64
+    elif lux < 50.0:
+        exp, gain = quantize_exposure(2500, 3196, mains_hz), 64
+    elif lux < 150.0:
+        exp, gain = quantize_exposure(1250, 3196, mains_hz), 48
+    elif lux < 400.0:
+        exp, gain = quantize_exposure(833, 3196, mains_hz), 32
+    else:
+        exp, gain = quantize_exposure(417, 3196, mains_hz), 24
+    return fit_vblank_for_exposure(exp), exp, gain
 
 
 class V4L2Cam:
@@ -182,6 +193,10 @@ class V4L2Cam:
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.v4l2_cam_grab_rgb_stats.restype = ctypes.c_int
+        self._has_neon_mad = hasattr(lib, "v4l2_cam_motion_mad")
+        if self._has_neon_mad:
+            lib.v4l2_cam_motion_mad.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            lib.v4l2_cam_motion_mad.restype = ctypes.c_float
         lib.v4l2_cam_close.argtypes = [ctypes.c_void_p]
 
         self._lib = lib
@@ -293,6 +308,14 @@ class V4L2Cam:
             float(self._p50_luma.value),
             float(self._p98_luma.value),
         )
+
+    def motion_mad(self, a: bytes, b: bytes) -> float:
+        n = min(len(a), len(b))
+        if n <= 0:
+            return 0.0
+        if self._has_neon_mad:
+            return float(self._lib.v4l2_cam_motion_mad(a, b, n))
+        return sum(abs(x - y) for x, y in zip(a[::4], b[::4])) / max(1, (n + 3) // 4)
 
     def close(self) -> None:
         if self._cam:
@@ -432,6 +455,8 @@ class DisplayStandbyBridge:
         self.enabled = enabled
         self.woke_by_proximity = False
         self._iface = None
+        self._cached_active: Optional[bool] = None
+        self._cached_active_ts: float = 0.0
 
     def _get_dbus_iface(self):
         if dbus is None:
@@ -469,7 +494,10 @@ class DisplayStandbyBridge:
             return None
         if dbus is not None:
             try:
-                return bool(self._get_dbus_iface().GetActive())
+                val = bool(self._get_dbus_iface().GetActive())
+                self._cached_active = val
+                self._cached_active_ts = time.monotonic()
+                return val
             except Exception:
                 self._iface = None
         out = self._gdbus(
@@ -481,15 +509,30 @@ class DisplayStandbyBridge:
         if out is None:
             return None
         if "true" in out.lower():
+            self._cached_active = True
+            self._cached_active_ts = time.monotonic()
             return True
         if "false" in out.lower():
+            self._cached_active = False
+            self._cached_active_ts = time.monotonic()
             return False
         return None
 
-    def _set_active(self, active: bool) -> bool:
+    def refresh_standby_cache(self, max_age_s: float = 5.0) -> Optional[bool]:
+        if not self.enabled:
+            return None
+        if self._cached_active is None or (time.monotonic() - self._cached_active_ts) >= max_age_s:
+            return self.is_standby_active()
+        return self._cached_active
+
+    def _set_active(self, active: bool, nonblocking: bool = False) -> bool:
         if dbus is not None:
             try:
-                self._get_dbus_iface().SetActive(bool(active))
+                iface = self._get_dbus_iface()
+                if nonblocking:
+                    iface.SetActive(bool(active), ignore_reply=True)
+                else:
+                    iface.SetActive(bool(active))
                 return True
             except Exception:
                 self._iface = None
@@ -503,8 +546,20 @@ class DisplayStandbyBridge:
         return res is not None
 
     def wake_from_standby(self) -> bool:
-        if self.is_standby_active() is True and self._set_active(False):
+        if not self.enabled:
+            return False
+        now = time.monotonic()
+        if self.woke_by_proximity and self._cached_active is False and (now - self._cached_active_ts) < 12.0:
+            return False
+        active = (
+            self._cached_active
+            if (self._cached_active is not None and (now - self._cached_active_ts) < 12.0)
+            else self.is_standby_active()
+        )
+        if active is True and self._set_active(False, nonblocking=True):
             self.woke_by_proximity = True
+            self._cached_active = False
+            self._cached_active_ts = time.monotonic()
             LOG.info("Woke ha-shell from Far StandBy (proximity=near)")
             return True
         return False
@@ -513,7 +568,9 @@ class DisplayStandbyBridge:
         if not self.woke_by_proximity:
             return False
         if self.is_standby_active() is False:
-            if self._set_active(True):
+            if self._set_active(True, nonblocking=True):
+                self._cached_active = True
+                self._cached_active_ts = time.monotonic()
                 LOG.info("Returned ha-shell to Far StandBy after room emptied")
         self.woke_by_proximity = False
         return True
@@ -617,6 +674,8 @@ def run_daemon(args: argparse.Namespace) -> None:
     prob_hist: deque[float] = deque(maxlen=3)
     burst_mode = False
     last_spatial: Optional[dict[str, object]] = None
+    last_res: Optional[dict[str, object]] = None
+    last_npu_ts = 0.0
     isp_mode = (
         ("rggb_awb+gamma+lsc" if not args.no_gamma_lsc else "linear")
         + ("+clahe" if not args.no_clahe else "")
@@ -703,7 +762,7 @@ def run_daemon(args: argparse.Namespace) -> None:
             cam_fail_streak = 0
 
             if prev_gray96 is not None:
-                motion_mad = sum(abs(a - b) for a, b in zip(gray96[::4], prev_gray96[::4])) / 2304.0
+                motion_mad = cam.motion_mad(gray96, prev_gray96)
             else:
                 motion_mad = 0.0
             prev_gray96 = gray96
@@ -714,48 +773,113 @@ def run_daemon(args: argparse.Namespace) -> None:
             lo_target, hi_target = (60.0, 180.0) if (burst_mode or near_streak == 1 or far_streak == 1) else (75.0, 155.0)
             new_vb, new_exp, new_gain = vblank, exposure, gain
 
-            # Exposure-first percentile AE with adaptive VBLANK + 50/60 Hz anti-banding
+            # Exposure-first percentile AE with tight dynamic VBLANK + 50/60 Hz anti-banding
             if p50_luma < lo_target and p98_luma < 245.0:
                 if exposure < 4167:
                     cand_exp = quantize_exposure(
                         max(exposure + 417, int(round(exposure * 1.35))), 6667, args.mains_hz
                     )
-                    if cand_exp > 2917 and new_vb < 6000:
-                        new_vb = 6000
-                    max_allowed = 7196 if new_vb >= 6000 else (1200 + new_vb - 4)
+                    cand_vb = fit_vblank_for_exposure(cand_exp)
+                    if cand_vb > new_vb or (new_vb - cand_vb) >= 256:
+                        new_vb = cand_vb
+                    max_allowed = min(7196, 1200 + new_vb - 4)
                     new_exp = min(max_allowed, cand_exp)
                 elif exposure < 6667 or gain < 248:
-                    new_vb = 6000
-                    new_exp = quantize_exposure(
+                    cand_exp = quantize_exposure(
                         max(exposure + 417, int(round(exposure * 1.25))), 6667, args.mains_hz
                     )
+                    new_vb = max(new_vb, fit_vblank_for_exposure(cand_exp))
+                    max_allowed = min(7196, 1200 + new_vb - 4)
+                    new_exp = min(max_allowed, cand_exp)
                     new_gain = min(248, max(gain + 16, int(round(gain * 1.25))))
             elif p50_luma > hi_target or p98_luma >= 248.0:
                 if gain > 32:
                     min_g = 32 if p50_luma < 220.0 else 16
                     new_gain = max(min_g, int(round(gain * 0.72)))
                 elif exposure > 4 or gain > 16:
-                    max_allowed = 7196 if new_vb >= 6000 else (1200 + new_vb - 4)
+                    max_allowed = min(7196, 1200 + new_vb - 4)
                     new_exp = quantize_exposure(int(round(exposure * 0.72)), max_allowed, args.mains_hz)
                     if new_exp == exposure and exposure > 4:
                         new_exp = max(4, exposure - 104)
                     if new_exp <= 417 and gain > 16:
                         new_gain = max(16, int(round(gain * 0.75)))
-                    if new_exp <= 2083 and new_vb > 2000:
-                        new_vb = 2000
+                    cand_vb = fit_vblank_for_exposure(new_exp)
+                    if (new_vb - cand_vb) >= 256:
+                        new_vb = cand_vb
 
             if new_vb != vblank or new_exp != exposure or new_gain != gain:
-                if new_vb != vblank:
+                if new_vb > vblank:
                     vblank = new_vb
                     cam.set_vblank(vblank)
                 if new_exp != exposure or new_gain != gain:
                     exposure, gain = new_exp, new_gain
                     cam.set_exposure(exposure, gain)
+                if new_vb < vblank:
+                    vblank = new_vb
+                    cam.set_vblank(vblank)
                 if p50_luma < 35.0 or p50_luma > 220.0:
                     settle_frames = 1
 
+            now = time.monotonic()
+            is_dark = p50_luma < args.dark_luma and (als_lux is None or als_lux < 2.0)
+            hb_interval = args.idle_heartbeat_interval * (1.5 if is_dark else 1.0)
+            run_npu = (
+                last_res is None
+                or stable_state != "empty"
+                or near_streak > 0
+                or far_streak > 0
+                or burst_mode
+                or motion_mad >= args.motion_gate
+                or (now - last_npu_ts) >= hb_interval
+            )
+
+            if not run_npu:
+                display.refresh_standby_cache(max_age_s=5.0)
+                if empty_since is not None and (now - empty_since) >= args.standby_hold_s:
+                    display.enter_standby_if_woke()
+                if last_present_ts > 0.0 and (now - last_present_ts) <= args.occupancy_hold_s:
+                    presence_on = True
+                else:
+                    presence_on = False
+                pres_str = "ON" if presence_on else "OFF"
+                if (now - last_snap_ts) >= 2.0:
+                    last_snap_ts = now
+                    is_10bit, _, _ = cam.get_info()
+                    _write_sensor_snapshot(
+                        {
+                            "presence": presence_on,
+                            "proximity_zone": stable_state,
+                            "person_prob": float(last_pub_attrs["person_prob"]) if last_pub_attrs else 0.0,
+                            "als_lux": round(als_lux, 1) if als_lux is not None else None,
+                            "p50_luma": round(p50_luma, 1),
+                            "motion_mad": round(motion_mad, 2),
+                            "depth_m": last_pub_attrs.get("depth_m") if last_pub_attrs else None,
+                            "rotate_deg": rot_deg,
+                            "is_10bit": is_10bit,
+                            "isp_mode": last_pub_attrs["isp_mode"] if last_pub_attrs else isp_mode,
+                            "updated_ts": round(time.time(), 3),
+                        }
+                    )
+                if (now - last_pub_ts) >= 5.0 and last_pub_attrs is not None:
+                    last_pub_ts = now
+                    pub_attrs = dict(last_pub_attrs)
+                    pub_attrs["motion_mad"] = round(motion_mad, 2)
+                    pub_attrs["p50_luma"] = round(p50_luma, 1)
+                    pub_attrs["capture_ms"] = round(cap_ms, 2)
+                    mqtt.publish("kukui/vp6_npu/proximity/presence", pres_str, retain=True)
+                    mqtt.publish("kukui/vp6_npu/proximity/state", stable_state, retain=True)
+                    mqtt.publish("kukui/vp6_npu/proximity/attrs", pub_attrs, retain=True)
+                poll_interval = 0.50 if is_dark else args.motion_poll_interval
+                elapsed = time.monotonic() - loop_t0
+                sleep_for = max(0.0, poll_interval - elapsed)
+                if sleep_for > 0.005:
+                    _sleep_interruptible(sleep_for)
+                continue
+
             try:
                 res = det.infer_gray96(gray96)
+                last_res = res
+                last_npu_ts = now
                 if spatial is not None:
                     last_spatial = spatial.infer_gray96(gray96)
             except (OSError, RuntimeError) as exc:
@@ -775,13 +899,24 @@ def run_daemon(args: argparse.Namespace) -> None:
             prob_hist.append(person_prob)
             sorted_p = sorted(prob_hist)
             med_prob = sorted_p[len(sorted_p) // 2]
+            fast_wake = (
+                not is_dark
+                and stable_state != "near"
+                and near_streak == 0
+                and person_prob >= args.fast_wake_threshold
+                and motion_mad >= args.fast_wake_motion
+            )
             smooth_prob = (
-                max(person_prob, med_prob)
-                if (near_streak == 0 and far_streak == 0 and person_prob >= args.near_threshold)
-                else med_prob
+                person_prob
+                if fast_wake
+                else (
+                    max(person_prob, med_prob)
+                    if (near_streak == 0 and far_streak == 0 and person_prob >= args.near_threshold)
+                    else med_prob
+                )
             )
 
-            if p50_luma < args.dark_luma and (als_lux is None or als_lux < 2.0):
+            if is_dark:
                 label = "empty"
             elif smooth_prob >= args.near_threshold:
                 label = "near"
@@ -792,7 +927,7 @@ def run_daemon(args: argparse.Namespace) -> None:
 
             now = time.monotonic()
             if label == "near":
-                near_streak += 1
+                near_streak = 2 if fast_wake else (near_streak + 1)
                 far_streak = 0
                 empty_since = None
                 last_present_ts = now
@@ -812,8 +947,10 @@ def run_daemon(args: argparse.Namespace) -> None:
                 display.wake_from_standby()
             elif far_streak >= 2:
                 stable_state = "far"
+                display.refresh_standby_cache(max_age_s=5.0)
             elif empty_since is not None and (now - empty_since) >= 2.0:
                 stable_state = "empty"
+                display.refresh_standby_cache(max_age_s=5.0)
 
             if empty_since is not None and (now - empty_since) >= args.standby_hold_s:
                 display.enter_standby_if_woke()
@@ -830,7 +967,9 @@ def run_daemon(args: argparse.Namespace) -> None:
             )
             if burst_mode:
                 interval = 0.0
-            elif p50_luma < args.dark_luma and (als_lux is None or als_lux < 2.0):
+            elif stable_state == "empty" and near_streak == 0 and far_streak == 0:
+                interval = 0.50 if is_dark else args.motion_poll_interval
+            elif is_dark:
                 interval = 2.5
             elif stable_state == "empty" and empty_since is not None and (now - empty_since) > 30.0:
                 interval = args.idle_interval
@@ -931,6 +1070,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--near-threshold", type=float, default=0.78)
     p.add_argument("--active-interval", type=float, default=1.0)
     p.add_argument("--idle-interval", type=float, default=1.5)
+    p.add_argument("--motion-poll-interval", type=float, default=0.25)
+    p.add_argument("--idle-heartbeat-interval", type=float, default=3.0)
+    p.add_argument("--motion-gate", type=float, default=3.0)
+    p.add_argument("--fast-wake-threshold", type=float, default=0.92)
+    p.add_argument("--fast-wake-motion", type=float, default=4.5)
     p.add_argument("--dark-luma", type=float, default=6.0)
     p.add_argument("--standby-hold-s", type=float, default=20.0)
     p.add_argument("--occupancy-hold-s", type=float, default=60.0)
