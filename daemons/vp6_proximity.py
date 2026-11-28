@@ -46,9 +46,257 @@ from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
 LOG = logging.getLogger("vp6-proximity")
 
 DEFAULT_VIDEO_DEV = "/dev/video1"
+DEFAULT_SPATIAL_MODEL_PATH = DEFAULT_MODEL_PATH.parent / "vp6_multitask_rgb_model.json"
 AVAIL_TOPIC = "kukui/vp6_npu/proximity/availability"
 LINE_TIME_US = 24.0
 SPATIAL_ZONES = ("empty", "near", "mid", "far")
+_ZOOM_LUT_CACHE: dict[float, tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]] = {}
+_ZOOM_C_FN = None
+_ZOOM_C_TRIED = False
+
+
+def _get_zoom_c_fn():
+    global _ZOOM_C_FN, _ZOOM_C_TRIED
+    if _ZOOM_C_TRIED:
+        return _ZOOM_C_FN
+    _ZOOM_C_TRIED = True
+    try:
+        lib = ctypes.CDLL(str(_find_v4l2_cam_lib()))
+        fn = lib.v4l2_cam_center_zoom_u8
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        _ZOOM_C_FN = fn
+    except (OSError, AttributeError):
+        _ZOOM_C_FN = None
+    return _ZOOM_C_FN
+
+
+def hflip_gray96(gray96: bytes) -> bytes:
+    """Horizontally mirror a 96x96 single-channel grayscale image."""
+    if len(gray96) != 96 * 96:
+        raise ValueError(f"Expected 9216 bytes, got {len(gray96)}")
+    return b"".join(gray96[y * 96 : (y + 1) * 96][::-1] for y in range(96))
+
+
+def _get_zoom_lut(frac: float) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]:
+    cached = _ZOOM_LUT_CACHE.get(frac)
+    if cached is not None:
+        return cached
+    crop = max(8, min(95, int(96 * frac)))
+    start = (96 - crop) // 2
+    scale = (crop - 1) / 95.0
+    rows: list[tuple[int, int, int, int]] = []
+    cols: list[tuple[int, int, int, int]] = []
+    for i in range(96):
+        coord = start + i * scale
+        c0 = int(coord)
+        c1 = min(95, c0 + 1)
+        w = int(round((coord - c0) * 256.0))
+        wi = 256 - w
+        rows.append((c0 * 96, c1 * 96, w, wi))
+        cols.append((c0, c1, w, wi))
+    _ZOOM_LUT_CACHE[frac] = (rows, cols)
+    return rows, cols
+
+
+def center_zoom_gray96(gray96: bytes, frac: float = 0.72) -> bytes:
+    """Bilinear center-crop zoom from 96*frac square back to 96x96 grayscale."""
+    if len(gray96) != 96 * 96:
+        raise ValueError(f"Expected 9216 bytes, got {len(gray96)}")
+    c_fn = _get_zoom_c_fn()
+    if c_fn is not None:
+        dst = (ctypes.c_uint8 * (96 * 96))()
+        if c_fn(gray96, 96, 96, ctypes.c_float(frac), dst) == 0:
+            return bytes(dst)
+    row_lut, col_lut = _get_zoom_lut(frac)
+    out = bytearray(96 * 96)
+    pos = 0
+    for r0, r1, wy, wyi in row_lut:
+        for c0, c1, wx, wxi in col_lut:
+            v0 = gray96[r0 + c0] * wxi + gray96[r0 + c1] * wx
+            v1 = gray96[r1 + c0] * wxi + gray96[r1 + c1] * wx
+            out[pos] = (v0 * wyi + v1 * wy + 32768) >> 16
+            pos += 1
+    return bytes(out)
+
+
+def evaluate_multiview_presence(
+    infer_fn,
+    gray96: bytes,
+    *,
+    far_threshold: float = 0.52,
+    near_threshold: float = 0.78,
+    near_hflip_avg: float = 0.74,
+    near_hflip_min: float = 0.62,
+    far_hflip_avg: float = 0.56,
+    far_hflip_min: float = 0.44,
+    zoom_gate_low: float = 0.25,
+    zoom_far_threshold: float = 0.72,
+    allow_zoom: bool = True,
+    enable_multiview: bool = True,
+) -> dict[str, object]:
+    """Cascaded multi-view TTA: HFlip anti-FP symmetry check + center-zoom FN recovery."""
+    r1 = infer_fn(gray96)
+    raw_p = float(r1["person_prob"])
+    not_p = float(r1.get("not_person_prob", 1.0 - raw_p))
+    tot_cyc = int(r1["cycles"])
+    tot_ms = float(r1["vp6_ms"])
+
+    if not enable_multiview:
+        if raw_p >= near_threshold:
+            lbl = "near"
+        elif raw_p >= far_threshold:
+            lbl = "far"
+        else:
+            lbl = "empty"
+        return {
+            "person_prob": raw_p,
+            "raw_prob": raw_p,
+            "not_person_prob": not_p,
+            "hflip_prob": None,
+            "zoom_prob": None,
+            "min_prob": raw_p,
+            "tta_mode": "single",
+            "tta_passes": 1,
+            "suggested_label": lbl,
+            "cycles": tot_cyc,
+            "vp6_ms": tot_ms,
+        }
+
+    if raw_p >= far_threshold:
+        r2 = infer_fn(hflip_gray96(gray96))
+        flip_p = float(r2["person_prob"])
+        tot_cyc += int(r2["cycles"])
+        tot_ms += float(r2["vp6_ms"])
+        avg_p = 0.5 * (raw_p + flip_p)
+        min_p = min(raw_p, flip_p)
+        if avg_p >= near_hflip_avg and min_p >= near_hflip_min:
+            lbl = "near"
+            eff_p = avg_p
+        elif avg_p >= far_hflip_avg and min_p >= far_hflip_min:
+            lbl = "far"
+            eff_p = avg_p
+        else:
+            # Asymmetric background false positive rejected by mirror confirmation
+            lbl = "empty"
+            eff_p = min_p
+        return {
+            "person_prob": eff_p,
+            "raw_prob": raw_p,
+            "not_person_prob": 1.0 - eff_p,
+            "hflip_prob": flip_p,
+            "zoom_prob": None,
+            "min_prob": min_p,
+            "tta_mode": "hflip",
+            "tta_passes": 2,
+            "suggested_label": lbl,
+            "cycles": tot_cyc,
+            "vp6_ms": tot_ms,
+        }
+
+    if allow_zoom and raw_p >= zoom_gate_low:
+        r2 = infer_fn(center_zoom_gray96(gray96, frac=0.72))
+        zoom_p = float(r2["person_prob"])
+        tot_cyc += int(r2["cycles"])
+        tot_ms += float(r2["vp6_ms"])
+        if zoom_p >= zoom_far_threshold:
+            # Recover distant/partially occluded human to "far" only (preserves 0% near-wake FPR)
+            eff_p = max(raw_p, far_hflip_avg)
+            lbl = "far"
+        else:
+            eff_p = raw_p
+            lbl = "empty"
+        return {
+            "person_prob": eff_p,
+            "raw_prob": raw_p,
+            "not_person_prob": 1.0 - eff_p,
+            "hflip_prob": None,
+            "zoom_prob": zoom_p,
+            "min_prob": raw_p,
+            "tta_mode": "zoom",
+            "tta_passes": 2,
+            "suggested_label": lbl,
+            "cycles": tot_cyc,
+            "vp6_ms": tot_ms,
+        }
+
+    return {
+        "person_prob": raw_p,
+        "raw_prob": raw_p,
+        "not_person_prob": not_p,
+        "hflip_prob": None,
+        "zoom_prob": None,
+        "min_prob": raw_p,
+        "tta_mode": "single",
+        "tta_passes": 1,
+        "suggested_label": "empty",
+        "cycles": tot_cyc,
+        "vp6_ms": tot_ms,
+    }
+
+
+def update_bg_ref_gray96(
+    bg_ref: Optional[bytes],
+    gray96: bytes,
+    alpha_num: int = 1,
+    alpha_den: int = 16,
+) -> bytes:
+    """Update the slow-adapting empty-room 96x96 grayscale reference via integer EMA."""
+    if bg_ref is None or len(bg_ref) != len(gray96):
+        return gray96
+    keep = alpha_den - alpha_num
+    half = alpha_den // 2
+    return bytes(((b * keep + g * alpha_num + half) // alpha_den) for b, g in zip(bg_ref, gray96))
+
+
+def fuse_presence_and_spatial(
+    label: str,
+    *,
+    stable_state: str,
+    person_prob: float,
+    raw_person_prob: float,
+    bg_diff_mad: Optional[float],
+    spatial_res: Optional[dict[str, object]],
+    static_bg_mad: float = 5.5,
+    static_bg_max_prob: float = 0.72,
+    spatial_empty_veto_prob: float = 0.25,
+    spatial_confirm_prob: float = 0.65,
+    spatial_near_max_m: float = 1.05,
+    spatial_far_min_m: float = 2.20,
+) -> tuple[str, str]:
+    """Fuse MobileNetV1 presence, empty-room static-BG MAD, and VP6SpatialDepthNetRGB."""
+    if (
+        label == "far"
+        and stable_state == "empty"
+        and raw_person_prob < static_bg_max_prob
+        and bg_diff_mad is not None
+        and bg_diff_mad < static_bg_mad
+        and spatial_res is not None
+        and float(spatial_res["prob"]) < spatial_empty_veto_prob
+    ):
+        return "empty", "static_bg_veto"
+
+    if (
+        label == "far"
+        and person_prob >= 0.56
+        and spatial_res is not None
+        and spatial_res["zone"] == "near"
+        and float(spatial_res["prob"]) >= spatial_confirm_prob
+        and 0.25 <= float(spatial_res["depth_m"]) <= spatial_near_max_m
+    ):
+        return "near", "spatial_near_promote"
+
+    if (
+        label == "near"
+        and person_prob < 0.80
+        and spatial_res is not None
+        and spatial_res["zone"] == "far"
+        and float(spatial_res["prob"]) >= spatial_confirm_prob
+        and float(spatial_res["depth_m"]) >= spatial_far_min_m
+    ):
+        return "far", "spatial_far_holdback"
+
+    return label, "none"
 
 
 def _find_v4l2_cam_lib() -> Path:
@@ -329,7 +577,10 @@ class VP6SpatialDepthRunner:
     def __init__(self, apu, model_json_path: str, core: int = 1) -> None:
         mp = Path(model_json_path)
         model = json.loads(mp.read_text(encoding="utf-8"))
-        weights_bytes = mp.with_name("vp6_multitask_weights.bin").read_bytes()
+        cand_weights = mp.with_name(mp.name.replace("_model.json", "_weights.bin"))
+        if not cand_weights.exists():
+            cand_weights = mp.with_name("vp6_multitask_rgb_weights.bin" if "rgb" in mp.name.lower() else "vp6_multitask_weights.bin")
+        weights_bytes = cand_weights.read_bytes()
         self.apu = apu
         self.core = core
         self.out_slot = int(model["out_slot"])
@@ -338,6 +589,7 @@ class VP6SpatialDepthRunner:
         max_act_bytes = max(64, int(model["max_act_bytes"]))
         self.graph_flags = APU_GRAPH_FLAG_TCM_PINGPONG if max_act_bytes <= 65536 else 0
         steps_meta = model["steps"]
+        self.in_c = int(steps_meta[0]["in_c"]) if steps_meta else 1
         self.num_steps = len(steps_meta)
 
         step_sz = ctypes.sizeof(ApuGraphStep)
@@ -402,8 +654,8 @@ class VP6SpatialDepthRunner:
         self.steps_bo.write(ctypes.string_at(steps_arr, self.num_steps * step_sz))
         self.weights_bo.write(weights_bytes)
 
-    def infer_gray96(self, gray96: bytes) -> dict[str, object]:
-        self.act0_bo.write(bytes((b - 128) & 0xFF for b in gray96))
+    def _infer_u8_bytes(self, u8_bytes: bytes) -> dict[str, object]:
+        self.act0_bo.write(bytes((b - 128) & 0xFF for b in u8_bytes))
         cyc = self.apu.exec_graph(
             self.steps_bo, self.num_steps, self.data_bos, flags=self.graph_flags, core=self.core
         )
@@ -442,6 +694,19 @@ class VP6SpatialDepthRunner:
         frac = pos - lo
         est_d = top8_d[lo] * (1.0 - frac) + top8_d[hi] * frac
         return {"prob": prob, "zone": SPATIAL_ZONES[zid], "depth_m": est_d, "vp6_ms": cyc / 525000.0}
+
+    def infer_gray96(self, gray96: bytes) -> dict[str, object]:
+        if self.in_c == 3:
+            rgb = bytearray(len(gray96) * 3)
+            for idx, b in enumerate(gray96):
+                rgb[idx * 3 + 0] = b
+                rgb[idx * 3 + 1] = b
+                rgb[idx * 3 + 2] = b
+            return self._infer_u8_bytes(bytes(rgb))
+        return self._infer_u8_bytes(gray96)
+
+    def infer_rgb96(self, rgb96: bytes) -> dict[str, object]:
+        return self._infer_u8_bytes(rgb96)
 
     def close(self) -> None:
         for bo in (self.steps_bo, self.weights_bo, self.act0_bo, self.act1_bo):
@@ -671,9 +936,13 @@ def run_daemon(args: argparse.Namespace) -> None:
     gain = 64
     settle_frames = 1
     prev_gray96: Optional[bytes] = None
+    bg_ref_gray96: Optional[bytes] = None
+    ae_changed_prev = False
     prob_hist: deque[float] = deque(maxlen=3)
     burst_mode = False
     last_spatial: Optional[dict[str, object]] = None
+    last_spatial_ts = 0.0
+    fusion_reason = "none"
     last_res: Optional[dict[str, object]] = None
     last_npu_ts = 0.0
     isp_mode = (
@@ -681,10 +950,19 @@ def run_daemon(args: argparse.Namespace) -> None:
         + ("+clahe" if not args.no_clahe else "")
     )
     rot_deg = read_accel_rotation() if args.rotate == "auto" else int(args.rotate)
+    prev_rot_deg = rot_deg
+    if args.no_spatial:
+        spatial_model_path = ""
+    elif args.spatial_model:
+        spatial_model_path = args.spatial_model
+    elif DEFAULT_SPATIAL_MODEL_PATH.exists():
+        spatial_model_path = str(DEFAULT_SPATIAL_MODEL_PATH)
+    else:
+        spatial_model_path = ""
 
     LOG.info(
-        "Started VP6 Core %d persistent V4L2 proximity daemon (%s, isp=%s, rot=%d (%s), mains=%dHz, spatial=%s)",
-        args.core, args.video_dev, isp_mode, rot_deg, args.rotate, args.mains_hz, bool(args.spatial_model),
+        "Started VP6 Core %d persistent V4L2 proximity daemon (%s, isp=%s, rot=%d (%s), mains=%dHz, spatial=%s, multiview=%s)",
+        args.core, args.video_dev, isp_mode, rot_deg, args.rotate, args.mains_hz, bool(spatial_model_path), not args.no_multiview_tta,
     )
 
     try:
@@ -693,12 +971,19 @@ def run_daemon(args: argparse.Namespace) -> None:
             mqtt.maybe_keepalive()
             if args.rotate == "auto":
                 rot_deg = read_accel_rotation()
+                if rot_deg != prev_rot_deg:
+                    bg_ref_gray96 = None
+                    prev_rot_deg = rot_deg
 
             if det is None:
                 try:
                     det = VP6PersonDetector(model_path=args.model, core=args.core)
-                    if args.spatial_model and Path(args.spatial_model).exists():
-                        spatial = VP6SpatialDepthRunner(det.apu, args.spatial_model, core=args.core)
+                    if spatial_model_path and Path(spatial_model_path).exists():
+                        spatial = VP6SpatialDepthRunner(det.apu, spatial_model_path, core=args.core)
+                        LOG.info(
+                            "VP6 Core %d spatial depth model ready (%s, in_c=%d)",
+                            args.core, spatial_model_path, spatial.in_c,
+                        )
                     if vp6_was_lost:
                         LOG.info("Recovered VP6 Core %d person detector", args.core)
                     else:
@@ -727,6 +1012,8 @@ def run_daemon(args: argparse.Namespace) -> None:
                     cam.set_exposure(exposure, gain)
                     settle_frames = 2
                     prev_gray96 = None
+                    bg_ref_gray96 = None
+                    ae_changed_prev = False
                     LOG.info(
                         "Opened persistent V4L2 stream (lux=%s, vb=%d, exp=%d, gain=%d, isp=%s)",
                         lux, vblank, exposure, gain, isp_mode,
@@ -766,6 +1053,8 @@ def run_daemon(args: argparse.Namespace) -> None:
             else:
                 motion_mad = 0.0
             prev_gray96 = gray96
+            ae_guard = ae_changed_prev
+            bg_diff_mad = cam.motion_mad(gray96, bg_ref_gray96) if bg_ref_gray96 is not None else None
 
             als_lux = read_als_lux(als_path)
             if als_lux is not None:
@@ -807,7 +1096,13 @@ def run_daemon(args: argparse.Namespace) -> None:
                     if (new_vb - cand_vb) >= 256:
                         new_vb = cand_vb
 
-            if new_vb != vblank or new_exp != exposure or new_gain != gain:
+            ae_changed_now = (new_vb != vblank or new_exp != exposure or new_gain != gain)
+            if ae_changed_now:
+                if (
+                    abs(new_exp - exposure) > max(1, exposure) * 0.25
+                    or abs(new_gain - gain) > max(1, gain) * 0.25
+                ):
+                    bg_ref_gray96 = None
                 if new_vb > vblank:
                     vblank = new_vb
                     cam.set_vblank(vblank)
@@ -819,6 +1114,7 @@ def run_daemon(args: argparse.Namespace) -> None:
                     cam.set_vblank(vblank)
                 if p50_luma < 35.0 or p50_luma > 220.0:
                     settle_frames = 1
+            ae_changed_prev = ae_changed_now
 
             now = time.monotonic()
             is_dark = p50_luma < args.dark_luma and (als_lux is None or als_lux < 2.0)
@@ -853,7 +1149,10 @@ def run_daemon(args: argparse.Namespace) -> None:
                             "als_lux": round(als_lux, 1) if als_lux is not None else None,
                             "p50_luma": round(p50_luma, 1),
                             "motion_mad": round(motion_mad, 2),
+                            "bg_diff_mad": round(bg_diff_mad, 2) if bg_diff_mad is not None else None,
                             "depth_m": last_pub_attrs.get("depth_m") if last_pub_attrs else None,
+                            "spatial_zone": last_pub_attrs.get("spatial_zone") if last_pub_attrs else None,
+                            "spatial_prob": last_pub_attrs.get("spatial_prob") if last_pub_attrs else None,
                             "rotate_deg": rot_deg,
                             "is_10bit": is_10bit,
                             "isp_mode": last_pub_attrs["isp_mode"] if last_pub_attrs else isp_mode,
@@ -876,12 +1175,44 @@ def run_daemon(args: argparse.Namespace) -> None:
                     _sleep_interruptible(sleep_for)
                 continue
 
+            enable_mv = not args.no_multiview_tta
+            allow_zoom = (not is_dark) and (motion_mad >= args.motion_gate or stable_state != "empty")
             try:
-                res = det.infer_gray96(gray96)
+                res = evaluate_multiview_presence(
+                    det.infer_gray96,
+                    gray96,
+                    far_threshold=args.far_threshold,
+                    near_threshold=args.near_threshold,
+                    near_hflip_avg=args.near_hflip_avg,
+                    near_hflip_min=args.near_hflip_min,
+                    far_hflip_avg=args.far_hflip_avg,
+                    far_hflip_min=args.far_hflip_min,
+                    zoom_far_threshold=args.zoom_far_threshold,
+                    allow_zoom=allow_zoom,
+                    enable_multiview=enable_mv,
+                )
                 last_res = res
                 last_npu_ts = now
-                if spatial is not None:
-                    last_spatial = spatial.infer_gray96(gray96)
+                cur_spatial: Optional[dict[str, object]] = None
+                need_spatial = (
+                    spatial is not None
+                    and (
+                        res["suggested_label"] != "empty"
+                        or stable_state != "empty"
+                        or near_streak > 0
+                        or far_streak > 0
+                        or last_spatial is None
+                        or (now - last_spatial_ts) >= args.spatial_heartbeat_s
+                    )
+                )
+                if need_spatial and spatial is not None:
+                    if spatial.in_c == 3:
+                        rgb96, _, _, _ = cam.grab_rgb_stats(96, 96, rotate_deg=rot_deg, wait_fresh=False)
+                        cur_spatial = spatial.infer_rgb96(rgb96)
+                    else:
+                        cur_spatial = spatial.infer_gray96(gray96)
+                    last_spatial = cur_spatial
+                    last_spatial_ts = now
             except (OSError, RuntimeError) as exc:
                 LOG.warning("VP6 Core %d inference error (%s); releasing handle for recovery", args.core, exc)
                 if spatial is not None:
@@ -895,35 +1226,75 @@ def run_daemon(args: argparse.Namespace) -> None:
                 continue
 
             person_prob = float(res["person_prob"])
+            raw_person_prob = float(res["raw_prob"])
             not_person_prob = float(res["not_person_prob"])
             prob_hist.append(person_prob)
             sorted_p = sorted(prob_hist)
             med_prob = sorted_p[len(sorted_p) // 2]
-            fast_wake = (
-                not is_dark
-                and stable_state != "near"
-                and near_streak == 0
-                and person_prob >= args.fast_wake_threshold
-                and motion_mad >= args.fast_wake_motion
-            )
+            if enable_mv:
+                fast_wake = (
+                    not is_dark
+                    and not ae_guard
+                    and stable_state != "near"
+                    and near_streak == 0
+                    and res["suggested_label"] == "near"
+                    and person_prob >= args.fast_wake_avg
+                    and float(res["min_prob"]) >= args.fast_wake_min
+                    and motion_mad >= args.fast_wake_motion
+                )
+            else:
+                fast_wake = (
+                    not is_dark
+                    and not ae_guard
+                    and stable_state != "near"
+                    and near_streak == 0
+                    and person_prob >= args.fast_wake_threshold
+                    and motion_mad >= args.fast_wake_motion
+                )
             smooth_prob = (
                 person_prob
                 if fast_wake
                 else (
                     max(person_prob, med_prob)
-                    if (near_streak == 0 and far_streak == 0 and person_prob >= args.near_threshold)
+                    if (near_streak == 0 and far_streak == 0 and res["suggested_label"] == "near")
                     else med_prob
                 )
             )
 
             if is_dark:
                 label = "empty"
+            elif enable_mv and res["tta_mode"] == "hflip" and res["suggested_label"] == "empty":
+                # Ghost false positive rejected by HFlip symmetry check
+                label = "empty"
+            elif enable_mv and res["tta_mode"] == "zoom":
+                # Center-zoom recovery can assert "far" presence only, never "near" wake
+                label = "far" if res["suggested_label"] == "far" else "empty"
+            elif enable_mv:
+                if smooth_prob >= args.near_hflip_avg and res["suggested_label"] == "near":
+                    label = "near"
+                elif smooth_prob >= args.far_threshold or res["suggested_label"] in ("far", "near"):
+                    label = "far"
+                else:
+                    label = "empty"
             elif smooth_prob >= args.near_threshold:
                 label = "near"
             elif smooth_prob >= args.far_threshold:
                 label = "far"
             else:
                 label = "empty"
+
+            if is_dark:
+                fusion_reason = "none"
+            else:
+                label, fusion_reason = fuse_presence_and_spatial(
+                    label,
+                    stable_state=stable_state,
+                    person_prob=person_prob,
+                    raw_person_prob=raw_person_prob,
+                    bg_diff_mad=bg_diff_mad,
+                    spatial_res=cur_spatial,
+                    static_bg_mad=args.static_bg_mad,
+                )
 
             now = time.monotonic()
             if label == "near":
@@ -951,6 +1322,20 @@ def run_daemon(args: argparse.Namespace) -> None:
             elif empty_since is not None and (now - empty_since) >= 2.0:
                 stable_state = "empty"
                 display.refresh_standby_cache(max_age_s=5.0)
+
+            if (
+                not is_dark
+                and not ae_guard
+                and not ae_changed_now
+                and label == "empty"
+                and stable_state == "empty"
+                and near_streak == 0
+                and far_streak == 0
+                and raw_person_prob < 0.35
+                and motion_mad < 2.0
+                and (cur_spatial is None or float(cur_spatial["prob"]) < 0.25)
+            ):
+                bg_ref_gray96 = update_bg_ref_gray96(bg_ref_gray96, gray96)
 
             if empty_since is not None and (now - empty_since) >= args.standby_hold_s:
                 display.enter_standby_if_woke()
@@ -983,8 +1368,12 @@ def run_daemon(args: argparse.Namespace) -> None:
             effective_isp_mode = ("mbra10_" if is_10bit else "") + isp_mode
             attrs: dict[str, object] = {
                 "person_prob": round(smooth_prob, 3),
-                "raw_person_prob": round(person_prob, 3),
+                "raw_person_prob": round(raw_person_prob, 3),
                 "not_person_prob": round(not_person_prob, 3),
+                "tta_mode": res["tta_mode"],
+                "tta_passes": res["tta_passes"],
+                "hflip_prob": round(float(res["hflip_prob"]), 3) if res["hflip_prob"] is not None else None,
+                "zoom_prob": round(float(res["zoom_prob"]), 3) if res["zoom_prob"] is not None else None,
                 "mean_luma": round(mean_luma, 1),
                 "p50_luma": round(p50_luma, 1),
                 "p98_luma": round(p98_luma, 1),
@@ -996,6 +1385,9 @@ def run_daemon(args: argparse.Namespace) -> None:
                 "awb_r": awb_r,
                 "awb_b": awb_b,
                 "motion_mad": round(motion_mad, 2),
+                "bg_diff_mad": round(bg_diff_mad, 2) if bg_diff_mad is not None else None,
+                "ae_guard": ae_guard,
+                "fusion_reason": fusion_reason,
                 "burst_mode": burst_mode,
                 "isp_mode": effective_isp_mode,
                 "rotate_deg": rot_deg,
@@ -1006,8 +1398,9 @@ def run_daemon(args: argparse.Namespace) -> None:
                 "model": "mobilenet_v1_0.25_96_int8",
             }
             if last_spatial is not None:
-                attrs["depth_m"] = round(float(last_spatial["depth_m"]), 2)
+                attrs["depth_m"] = round(float(last_spatial["depth_m"]), 2) if last_spatial["zone"] != "empty" else None
                 attrs["spatial_zone"] = last_spatial["zone"]
+                attrs["spatial_prob"] = round(float(last_spatial["prob"]), 3)
                 attrs["depth_vp6_ms"] = round(float(last_spatial["vp6_ms"]), 2)
 
             if stable_state != last_snap_state or (now - last_snap_ts) >= 2.0:
@@ -1021,7 +1414,10 @@ def run_daemon(args: argparse.Namespace) -> None:
                         "als_lux": round(als_lux, 1) if als_lux is not None else None,
                         "p50_luma": round(p50_luma, 1),
                         "motion_mad": round(motion_mad, 2),
+                        "bg_diff_mad": attrs.get("bg_diff_mad"),
                         "depth_m": attrs.get("depth_m"),
+                        "spatial_zone": attrs.get("spatial_zone"),
+                        "spatial_prob": attrs.get("spatial_prob"),
                         "rotate_deg": rot_deg,
                         "is_10bit": is_10bit,
                         "isp_mode": effective_isp_mode,
@@ -1065,6 +1461,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--subdev", default="")
     p.add_argument("--model", default=str(DEFAULT_MODEL_PATH))
     p.add_argument("--spatial-model", default="")
+    p.add_argument("--no-spatial", action="store_true")
+    p.add_argument("--spatial-heartbeat-s", type=float, default=10.0)
+    p.add_argument("--static-bg-mad", type=float, default=5.5)
     p.add_argument("--core", type=int, default=1)
     p.add_argument("--far-threshold", type=float, default=0.52)
     p.add_argument("--near-threshold", type=float, default=0.78)
@@ -1074,7 +1473,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--idle-heartbeat-interval", type=float, default=3.0)
     p.add_argument("--motion-gate", type=float, default=3.0)
     p.add_argument("--fast-wake-threshold", type=float, default=0.92)
+    p.add_argument("--fast-wake-avg", type=float, default=0.86)
+    p.add_argument("--fast-wake-min", type=float, default=0.76)
     p.add_argument("--fast-wake-motion", type=float, default=4.5)
+    p.add_argument("--near-hflip-avg", type=float, default=0.74)
+    p.add_argument("--near-hflip-min", type=float, default=0.62)
+    p.add_argument("--far-hflip-avg", type=float, default=0.56)
+    p.add_argument("--far-hflip-min", type=float, default=0.44)
+    p.add_argument("--zoom-far-threshold", type=float, default=0.72)
+    p.add_argument("--no-multiview-tta", action="store_true")
     p.add_argument("--dark-luma", type=float, default=6.0)
     p.add_argument("--standby-hold-s", type=float, default=20.0)
     p.add_argument("--occupancy-hold-s", type=float, default=60.0)

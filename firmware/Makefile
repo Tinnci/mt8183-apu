@@ -5,11 +5,11 @@ OBJDUMP := $(TOOLCHAIN)objdump
 
 # Base Xtensa LX7 + verified hardware MUL32 (-DUSE_HW_MUL32) for MVPU6_0226
 CFLAGS_BASE := -mabi=call0 -mlongcalls -mtext-section-literals \
-               -O2 -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror \
+               -O3 -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror \
                -DUSE_HW_MUL32
 LDFLAGS     := -nostdlib -Wl,--build-id=none
 
-SRCS := start.S rsc_table.c trace.c hw_probe.c mpu.c virtio_rpmsg.c ops.c main.c
+SRCS := start.S tcm_dot.S rsc_table.c trace.c hw_probe.c mpu.c virtio_rpmsg.c ops.c main.c
 
 all: build/apu0.elf build/apu1.elf
 

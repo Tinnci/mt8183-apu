@@ -162,11 +162,13 @@ class VP6AudioVAD:
     FRAME_LEN = 256
     FRAME_STEP = 320
 
-    def __init__(self, core: int = 0) -> None:
+    def __init__(self, core: int = 0, apu: Optional[MTKAPU] = None) -> None:
         self.core = core
-        self.apu = MTKAPU()
+        self._owns_apu = apu is None
+        self.apu = MTKAPU() if apu is None else apu
         if not self.apu.is_online(core):
-            self.apu.close()
+            if self._owns_apu:
+                self.apu.close()
             raise RuntimeError(f"VP6 core {core} is offline")
         self.w_dft = _build_hann_dft_weights()
         self.w1, self.b1, self.w2, self.b2 = _build_vad_mlp()
@@ -175,7 +177,8 @@ class VP6AudioVAD:
         self.initialized_floor = False
 
     def close(self) -> None:
-        self.apu.close()
+        if self._owns_apu:
+            self.apu.close()
 
     def evaluate(self, pcm_bytes: bytes) -> dict[str, float | int]:
         samples = array.array("h")
@@ -314,6 +317,17 @@ def _pcm16_rms(payload: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / n)
 
 
+def should_veto_mww_detection(
+    avg_prob: float,
+    vad_score: float,
+    *,
+    min_vad_score: float = 0.30,
+    bypass_prob: float = 0.985,
+) -> bool:
+    """Return True when microWakeWord fired on non-speech acoustics."""
+    return vad_score < min_vad_score and avg_prob < bypass_prob
+
+
 class WyomingVADProxyServer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -333,7 +347,9 @@ class WyomingVADProxyServer:
         self.total_chunks = 0
         self.forwarded_chunks = 0
         self.detections = 0
+        self.vetoed_detections = 0
         self.last_score = 0.0
+        self.last_vad_score = 0.0
         self.last_prob = 0.0
         self.last_avg_prob = 0.0
         self.last_rms = 0.0
@@ -378,18 +394,26 @@ class WyomingVADProxyServer:
                     fe_lib_path=self.args.mww_fe_lib,
                     core=self.args.core,
                 )
+                if not getattr(self.args, "no_mww_vad_gate", False):
+                    try:
+                        self.vad = VP6AudioVAD(core=self.args.core, apu=self.mww.apu)
+                    except Exception as vad_exc:
+                        self.vad = None
+                        LOG.warning("VP6 Core %d shared formant VAD init failed (%s); running MWW un-gated", self.args.core, vad_exc)
                 self.mode = "native_mww"
                 self.gate_state = STATE_NATIVE_MWW
                 self._vad_was_lost = False
                 LOG.info(
-                    "Initialized native VP6 Core %d microWakeWord (%s, cutoff=%.2f, win=%d)",
+                    "Initialized native VP6 Core %d microWakeWord (%s, cutoff=%.2f, win=%d, vad_gate=%s)",
                     self.args.core,
                     self.mww.wake_word,
                     self.mww.probability_cutoff,
                     self.mww.sliding_window_size,
+                    self.vad is not None,
                 )
                 return True
             except Exception as exc:
+                self.vad = None
                 self.mww = None
                 LOG.warning("VP6 Core %d microWakeWord init failed (%s)", self.args.core, exc)
                 if req_mode == "mww":
@@ -420,18 +444,18 @@ class WyomingVADProxyServer:
             return False
 
     def _drop_engine_sync(self, reason: str) -> None:
-        if self.mww is not None:
-            try:
-                self.mww.close()  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            self.mww = None
         if self.vad is not None:
             try:
                 self.vad.close()
             except Exception:
                 pass
             self.vad = None
+        if self.mww is not None:
+            try:
+                self.mww.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self.mww = None
         self._vad_was_lost = True
         self.mode = "failover_proxy"
         self.gate_state = STATE_PASSTHROUGH
@@ -472,17 +496,21 @@ class WyomingVADProxyServer:
             },
         )
 
-    def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int | str]]:
+    def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int | str | bool]]:
         now = time.monotonic()
         voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
-        attrs: dict[str, float | int | str] = {
+        vad_gate = bool(self.vad is not None and not getattr(self.args, "no_mww_vad_gate", False))
+        attrs: dict[str, float | int | str | bool] = {
             "mode": self.mode,
             "forwarded_pct": fwd_pct,
             "speech_score": round(self.last_score, 3),
+            "vad_score": round(self.last_vad_score, 3),
+            "vad_gate": vad_gate,
             "prob": round(self.last_prob, 4),
             "avg_prob": round(self.last_avg_prob, 4),
             "detections": self.detections,
+            "vetoed_detections": self.vetoed_detections,
             "rms": round(self.last_rms, 1),
             "vp6_cycles": self.last_cycles,
             "vp6_ms": round(self.last_vp6_ms, 2),
@@ -523,8 +551,11 @@ class WyomingVADProxyServer:
             "state": self.gate_state,
             "ambient_rms": round(self.last_rms, 1),
             "speech_score": round(self.last_score, 3),
+            "vad_score": round(self.last_vad_score, 3),
+            "vad_gate": bool(self.vad is not None and not getattr(self.args, "no_mww_vad_gate", False)),
             "mode": self.mode,
             "detections": self.detections,
+            "vetoed_detections": self.vetoed_detections,
             "updated_ts": round(time.time(), 3),
         }
         tmp = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
@@ -626,6 +657,9 @@ class WyomingVADProxyServer:
             return True
 
         pcm_accum = bytearray()
+        mww_pcm_ring = bytearray()
+        mww_ring_max = VP6AudioVAD.WINDOW_SAMPLES * 2
+        last_vad_cal_ts = 0.0
         preroll: deque[bytes] = deque(maxlen=self.args.preroll_chunks)
         priming_until = 0.0
         active_until = 0.0
@@ -703,6 +737,7 @@ class WyomingVADProxyServer:
                         stream_channels = int(ev_data.get("channels", 1))
                     last_audio_start_frame = raw_frame
                     pcm_accum.clear()
+                    mww_pcm_ring.clear()
                     preroll.clear()
                     now = time.monotonic()
                     if self.mww is not None and streaming_native and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
@@ -728,6 +763,7 @@ class WyomingVADProxyServer:
 
                 if ev_type == "audio-stop":
                     pcm_accum.clear()
+                    mww_pcm_ring.clear()
                     preroll.clear()
                     if up_w is not None:
                         up_w.write(raw_frame)
@@ -753,6 +789,9 @@ class WyomingVADProxyServer:
                 # Native VP6 Core 0 microWakeWord path
                 if streaming_native and self.mww is not None and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
                     self.last_rms = _pcm16_rms(payload)
+                    mww_pcm_ring.extend(payload)
+                    if len(mww_pcm_ring) > mww_ring_max:
+                        del mww_pcm_ring[:-mww_ring_max]
                     try:
                         async with self.vad_lock:
                             cur_mww = self.mww
@@ -767,15 +806,45 @@ class WyomingVADProxyServer:
                             self.last_cycles = int(last_r["cycles"])
                             self.last_vp6_ms = float(last_r["vp6_ms"])
                             det_hit = any(r["detected"] for r in chunk_res)
+                            vad_gate_on = (
+                                self.vad is not None
+                                and not getattr(self.args, "no_mww_vad_gate", False)
+                                and len(mww_pcm_ring) >= mww_ring_max
+                            )
                             if det_hit and now >= cooldown_until:
+                                if vad_gate_on:
+                                    async with self.vad_lock:
+                                        cur_vad = self.vad
+                                        if cur_vad is not None:
+                                            vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
+                                            self.last_vad_score = float(vad_res["score"])
+                                    if should_veto_mww_detection(
+                                        self.last_avg_prob,
+                                        self.last_vad_score,
+                                        min_vad_score=float(getattr(self.args, "mww_vad_min_score", 0.30)),
+                                        bypass_prob=float(getattr(self.args, "mww_vad_bypass_prob", 0.985)),
+                                    ):
+                                        self.vetoed_detections += 1
+                                        cooldown_until = now + min(0.5, self.args.cooldown_s)
+                                        det_name = last_detect_names[0] if last_detect_names else "alexa"
+                                        LOG.info(
+                                            "VP6 Core %d MWW DETECTION VETOED by formant VAD '%s' "
+                                            "(avg_prob=%.4f, vad_score=%.3f, rms=%.1f)",
+                                            self.args.core, det_name, self.last_avg_prob, self.last_vad_score, self.last_rms,
+                                        )
+                                        async with self.vad_lock:
+                                            if self.mww is not None:
+                                                await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
+                                        self._schedule_telemetry(force=True)
+                                        continue
                                 cooldown_until = now + self.args.cooldown_s
                                 self.detections += 1
                                 self._detect_active_until = now + self.args.hangover_s
                                 ts_ns = time.monotonic_ns()
                                 det_name = last_detect_names[0] if last_detect_names else "alexa"
                                 LOG.info(
-                                    "VP6 Core %d NATIVE DETECTION '%s' (avg_prob=%.4f, vp6=%.2f ms)",
-                                    self.args.core, det_name, self.last_avg_prob, self.last_vp6_ms,
+                                    "VP6 Core %d NATIVE DETECTION '%s' (avg_prob=%.4f, vad_score=%.3f, vp6=%.2f ms)",
+                                    self.args.core, det_name, self.last_avg_prob, self.last_vad_score, self.last_vp6_ms,
                                 )
                                 client_w.write(_encode_wyoming_frame("detection", {"name": det_name, "timestamp": ts_ns}))
                                 await client_w.drain()
@@ -784,6 +853,13 @@ class WyomingVADProxyServer:
                                         await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
                                 self._schedule_telemetry(force=True)
                                 continue
+                            if vad_gate_on and (now - last_vad_cal_ts) >= 1.0:
+                                last_vad_cal_ts = now
+                                async with self.vad_lock:
+                                    cur_vad = self.vad
+                                    if cur_vad is not None:
+                                        vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
+                                        self.last_vad_score = float(vad_res["score"])
                         self._schedule_telemetry()
                         continue
                     except Exception as exc:
@@ -982,12 +1058,12 @@ class WyomingVADProxyServer:
             except asyncio.CancelledError:
                 pass
             async with self.vad_lock:
-                if self.mww is not None:
-                    self.mww.close()  # type: ignore[attr-defined]
-                    self.mww = None
                 if self.vad is not None:
                     self.vad.close()
                     self.vad = None
+                if self.mww is not None:
+                    self.mww.close()  # type: ignore[attr-defined]
+                    self.mww = None
             async with self._mqtt_publish_lock:
                 await asyncio.to_thread(self.mqtt.disconnect, True)
 
@@ -999,6 +1075,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mww-config", default=str(MWW_CONFIG_PATH))
     p.add_argument("--mww-fe-lib", default=str(MWW_FE_LIB_PATH))
     p.add_argument("--cooldown-s", type=float, default=1.5)
+    p.add_argument("--mww-vad-min-score", type=float, default=0.30)
+    p.add_argument("--mww-vad-bypass-prob", type=float, default=0.985)
+    p.add_argument("--no-mww-vad-gate", action="store_true")
     p.add_argument("--listen-host", default="127.0.0.1")
     p.add_argument("--listen-port", type=int, default=10401)
     p.add_argument("--upstream-host", default="127.0.0.1")
@@ -1027,10 +1106,10 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        if proxy.mww is not None:
-            proxy.mww.close()  # type: ignore[attr-defined]
         if proxy.vad is not None:
             proxy.vad.close()
+        if proxy.mww is not None:
+            proxy.mww.close()  # type: ignore[attr-defined]
         proxy.mqtt.close()
 
 

@@ -20,15 +20,28 @@ from earcon_engine import compute_adaptive_scale
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
 from vp6_microwakeword import VP6MicroWakeWord
 from vp6_proximity import (
+    DEFAULT_SPATIAL_MODEL_PATH,
     DEFAULT_VIDEO_DEV,
     DisplayStandbyBridge,
     V4L2Cam,
+    VP6SpatialDepthRunner,
+    center_zoom_gray96,
+    evaluate_multiview_presence,
     fit_vblank_for_exposure,
+    fuse_presence_and_spatial,
+    hflip_gray96,
     quantize_exposure,
     seed_exposure_from_lux,
+    update_bg_ref_gray96,
 )
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
-from vp6_vad_proxy import VP6AudioVAD, WyomingVADProxyServer, _encode_wyoming_frame, _read_wyoming_frame
+from vp6_vad_proxy import (
+    VP6AudioVAD,
+    WyomingVADProxyServer,
+    _encode_wyoming_frame,
+    _read_wyoming_frame,
+    should_veto_mww_detection,
+)
 
 
 def _synth_pcm(duration_s: float, sample_fn) -> bytes:
@@ -117,6 +130,17 @@ def test_proximity_core1() -> None:
             f"cycles={r_empty['cycles']} ({r_empty['vp6_ms']:.1f} ms)"
         )
 
+        # 2b. Live silicon cascaded multi-view check
+        mv_person = evaluate_multiview_presence(det.infer_gray96, img_person, allow_zoom=True)
+        mv_empty = evaluate_multiview_presence(det.infer_gray96, img_empty, allow_zoom=True)
+        assert mv_person["suggested_label"] == "near" and mv_person["tta_passes"] == 2, mv_person
+        assert mv_empty["suggested_label"] == "empty" and mv_empty["tta_mode"] in ("single", "zoom"), mv_empty
+        print(
+            f"  [PASS] Live silicon MultiView TTA: person->{mv_person['suggested_label']} "
+            f"({mv_person['tta_mode']}, flip={mv_person['hflip_prob']:.4f}, {mv_person['vp6_ms']:.1f} ms) | "
+            f"no_person->{mv_empty['suggested_label']} ({mv_empty['tta_mode']}, {mv_empty['vp6_ms']:.1f} ms)"
+        )
+
         # 3. Persistent V4L2Cam 10-bit MBRA live capture -> VP6 Core 1 + RGB API check
         cam = V4L2Cam(DEFAULT_VIDEO_DEV)
         try:
@@ -138,9 +162,20 @@ def test_proximity_core1() -> None:
             assert len(rgb320) == 320 * 240 * 3
             r_live = det.infer_gray96(gray_live)
             assert abs((r_live["person_prob"] + r_live["not_person_prob"]) - 1.0) < 1e-3
+            sp_msg = ""
+            if DEFAULT_SPATIAL_MODEL_PATH.exists():
+                spatial = VP6SpatialDepthRunner(det.apu, str(DEFAULT_SPATIAL_MODEL_PATH), core=1)
+                try:
+                    r_sp = spatial.infer_rgb96(rgb96)
+                    assert 0.0 <= float(r_sp["prob"]) <= 1.0, r_sp
+                    assert r_sp["zone"] in ("empty", "near", "mid", "far"), r_sp
+                    assert float(r_sp["vp6_ms"]) < 80.0, f"VP6SpatialDepthNetRGB slow: {r_sp}"
+                    sp_msg = f" | spatial={r_sp['zone']}({float(r_sp['prob']):.3f}, {float(r_sp['depth_m']):.2f}m, {float(r_sp['vp6_ms']):.1f} ms)"
+                finally:
+                    spatial.close()
             print(
                 f"  [PASS] Live V4L2 MBRA 10-bit -> VP6 Core 1: person={r_live['person_prob']:.4f} "
-                f"p50={p50_luma:.1f} awb=({awb_r:.2f},{awb_b:.2f}) cam={cap_ms:.1f} ms vp6={r_live['vp6_ms']:.1f} ms"
+                f"p50={p50_luma:.1f} awb=({awb_r:.2f},{awb_b:.2f}) cam={cap_ms:.1f} ms vp6={r_live['vp6_ms']:.1f} ms{sp_msg}"
             )
         finally:
             cam.close()
@@ -346,7 +381,30 @@ def test_microwakeword_core0() -> None:
         assert res_h and max(r["avg_prob"] for r in res_h) < 0.25, f"Hum false trigger: {res_h[-1]}"
         assert sum(r["detected"] for r in res_h) == 0
         avg_ms = sum(r["vp6_ms"] for r in res_h) / len(res_h)
-        print(f"  [PASS] microWakeWord silence/80Hz hum rejected (max_avg={max(r['avg_prob'] for r in res_h):.4f}, {avg_ms:.2f} ms/chunk)")
+
+        # Shared-APU coexistence test: VP6AudioVAD shares mww.apu cleanly without corrupting mww
+        vad_shared = VP6AudioVAD(core=0, apu=mww.apu)
+        try:
+            for _ in range(8):
+                vad_shared.evaluate(_synth_pcm(0.16, lambda t: rng.gauss(0.0, 25.0)))
+            r_vad_hum = vad_shared.evaluate(_synth_pcm(0.16, lambda t: 600.0 * math.sin(2.0 * math.pi * 80.0 * t)))
+            assert float(r_vad_hum["score"]) < 0.30, f"Shared VAD failed hum rejection: {r_vad_hum}"
+            r_vad_sp = vad_shared.evaluate(
+                _synth_pcm(
+                    0.16,
+                    lambda t: (
+                        1800.0 * math.sin(2.0 * math.pi * 300.0 * t)
+                        + 1400.0 * math.sin(2.0 * math.pi * 950.0 * t)
+                        + 900.0 * math.sin(2.0 * math.pi * 2100.0 * t)
+                    ),
+                )
+            )
+            assert float(r_vad_sp["score"]) >= 0.70, f"Shared VAD missed speech: {r_vad_sp}"
+        finally:
+            vad_shared.close()
+        res_after = mww.process_pcm(quiet[: 30 * 32])
+        assert res_after, "mww.apu unusable after closing shared VP6AudioVAD"
+        print(f"  [PASS] microWakeWord + shared formant VAD gate OK (max_avg={max(r['avg_prob'] for r in res_h):.4f}, {avg_ms:.2f} ms/chunk)")
     finally:
         mww.close()
 
@@ -372,6 +430,7 @@ def test_microwakeword_core0() -> None:
         )
         srv_obj = WyomingVADProxyServer(args)
         assert srv_obj.mode == "native_mww", f"Expected native_mww, got {srv_obj.mode}"
+        assert srv_obj.vad is not None, "Expected shared formant VAD gate enabled in native_mww"
         srv = await asyncio.start_server(srv_obj.handle_client, "127.0.0.1", 0)
         port = srv.sockets[0].getsockname()[1]
         try:
@@ -416,6 +475,8 @@ def test_microwakeword_core0() -> None:
             srv_obj.stop_event.set()
             srv.close()
             await srv.wait_closed()
+            if srv_obj.vad is not None:
+                srv_obj.vad.close()
             if srv_obj.mww is not None:
                 srv_obj.mww.close()  # type: ignore[attr-defined]
             srv_obj.mqtt.close()
@@ -575,9 +636,100 @@ def test_voice_control_api() -> None:
     print(f"  [PASS] Voice /voice/context, /voice/cue ({cue_ms:.1f} ms), and /voice/action contract")
 
 
+def test_multiview_confusion_matrix() -> None:
+    print("=== Testing Cascaded Multi-View TTA Confusion Matrix Policy ===")
+    sample = bytes(((y * 7 + x * 3) & 0xFF) for y in range(96) for x in range(96))
+    flipped = hflip_gray96(sample)
+    assert len(flipped) == 96 * 96
+    assert hflip_gray96(flipped) == sample
+    t0 = time.monotonic()
+    zoomed = center_zoom_gray96(sample, frac=0.72)
+    zoom_ms = (time.monotonic() - t0) * 1000.0
+    assert len(zoomed) == 96 * 96 and zoom_ms < 5.0, f"Unexpected zoom result: len={len(zoomed)} {zoom_ms:.1f}ms"
+
+    def mock_infer_seq(probs: list[float]):
+        it = iter(probs)
+        return lambda _img: {"person_prob": next(it), "not_person_prob": 0.0, "cycles": 60_000_000, "vp6_ms": 119.0}
+
+    # 1. Clear empty -> 1 pass only
+    r1 = evaluate_multiview_presence(mock_infer_seq([0.14]), sample)
+    assert r1["tta_passes"] == 1 and r1["tta_mode"] == "single" and r1["suggested_label"] == "empty"
+    # 2. Asymmetric ghost FP -> 2 passes hflip, rejected to empty
+    r2 = evaluate_multiview_presence(mock_infer_seq([0.84, 0.31]), sample)
+    assert r2["tta_passes"] == 2 and r2["tta_mode"] == "hflip" and r2["suggested_label"] == "empty"
+    # 3. True near person -> 2 passes hflip, confirmed near
+    r3 = evaluate_multiview_presence(mock_infer_seq([0.86, 0.81]), sample)
+    assert r3["tta_passes"] == 2 and r3["tta_mode"] == "hflip" and r3["suggested_label"] == "near"
+    # 4. Distant/occluded person -> 2 passes zoom, recovered as far (never near)
+    r4 = evaluate_multiview_presence(mock_infer_seq([0.36, 0.82]), sample)
+    assert r4["tta_passes"] == 2 and r4["tta_mode"] == "zoom" and r4["suggested_label"] == "far"
+    print(f"  [PASS] Cascaded Multi-View empty/ghost-FP/near/distant-zoom policy OK (center_zoom={zoom_ms:.2f} ms)")
+
+
+def test_fusion_and_vad_gate_policy() -> None:
+    print("=== Testing Dual-Model Spatial Fusion, Static-BG Reference & MWW Formant Veto Policy ===")
+    # 1. Core 0 formant VAD veto policy
+    assert should_veto_mww_detection(0.92, 0.05) is True
+    assert should_veto_mww_detection(0.88, 0.015) is True
+    assert should_veto_mww_detection(0.86, 0.85) is False
+    assert should_veto_mww_detection(0.992, 0.10) is False
+
+    # 2. Core 1 static-BG hard-negative veto vs moving person vs metric depth refinement
+    assert fuse_presence_and_spatial(
+        "far",
+        stable_state="empty",
+        person_prob=0.61,
+        raw_person_prob=0.61,
+        bg_diff_mad=1.8,
+        spatial_res={"prob": 0.04, "zone": "empty", "depth_m": 0.0},
+    ) == ("empty", "static_bg_veto")
+    assert fuse_presence_and_spatial(
+        "far",
+        stable_state="empty",
+        person_prob=0.61,
+        raw_person_prob=0.61,
+        bg_diff_mad=14.2,
+        spatial_res={"prob": 0.04, "zone": "empty", "depth_m": 0.0},
+    ) == ("far", "none")
+    assert fuse_presence_and_spatial(
+        "far",
+        stable_state="far",
+        person_prob=0.62,
+        raw_person_prob=0.62,
+        bg_diff_mad=12.0,
+        spatial_res={"prob": 0.88, "zone": "near", "depth_m": 0.72},
+    ) == ("near", "spatial_near_promote")
+    assert fuse_presence_and_spatial(
+        "near",
+        stable_state="far",
+        person_prob=0.76,
+        raw_person_prob=0.76,
+        bg_diff_mad=10.5,
+        spatial_res={"prob": 0.85, "zone": "far", "depth_m": 2.85},
+    ) == ("far", "spatial_far_holdback")
+    assert fuse_presence_and_spatial(
+        "near",
+        stable_state="far",
+        person_prob=0.91,
+        raw_person_prob=0.91,
+        bg_diff_mad=10.5,
+        spatial_res={"prob": 0.85, "zone": "far", "depth_m": 2.85},
+    ) == ("near", "none")
+
+    # 3. Empty-room EMA bounds & smooth convergence
+    bg = bytes([40] * 96)
+    nxt = bytes([200] * 96)
+    for _ in range(32):
+        bg = update_bg_ref_gray96(bg, nxt)
+    assert all(160 <= b <= 200 for b in bg), f"Unexpected EMA convergence: {bg[0]}"
+    print("  [PASS] MWW formant veto + spatial depth fusion + static-BG EMA policy OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
+    test_multiview_confusion_matrix()
+    test_fusion_and_vad_gate_policy()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()

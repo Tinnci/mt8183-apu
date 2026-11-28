@@ -913,6 +913,48 @@ float v4l2_cam_motion_mad(const uint8_t *a, const uint8_t *b, int n)
 	return (float)sum / (float)n;
 }
 
+int v4l2_cam_center_zoom_u8(const uint8_t *src, int w, int h, float frac, uint8_t *dst)
+{
+	if (!src || !dst || w < 2 || h < 2)
+		return -1;
+	int cw = (int)((float)w * frac);
+	int ch = (int)((float)h * frac);
+	if (cw < 2)
+		cw = 2;
+	if (ch < 2)
+		ch = 2;
+	if (cw > w)
+		cw = w;
+	if (ch > h)
+		ch = h;
+	int x0 = (w - cw) / 2;
+	int y0 = (h - ch) / 2;
+	float sx = (float)(cw - 1) / (float)(w - 1);
+	float sy = (float)(ch - 1) / (float)(h - 1);
+
+	for (int dy = 0; dy < h; dy++) {
+		float fy = (float)y0 + (float)dy * sy;
+		int iy0 = (int)fy;
+		int iy1 = (iy0 + 1 < h) ? (iy0 + 1) : (h - 1);
+		int wy = (int)((fy - (float)iy0) * 256.0f + 0.5f);
+		int wyi = 256 - wy;
+		const uint8_t *row0 = src + iy0 * w;
+		const uint8_t *row1 = src + iy1 * w;
+		uint8_t *out = dst + dy * w;
+		for (int dx = 0; dx < w; dx++) {
+			float fx = (float)x0 + (float)dx * sx;
+			int ix0 = (int)fx;
+			int ix1 = (ix0 + 1 < w) ? (ix0 + 1) : (w - 1);
+			int wx = (int)((fx - (float)ix0) * 256.0f + 0.5f);
+			int wxi = 256 - wx;
+			int v0 = (int)row0[ix0] * wxi + (int)row0[ix1] * wx;
+			int v1 = (int)row1[ix0] * wxi + (int)row1[ix1] * wx;
+			out[dx] = (uint8_t)((v0 * wyi + v1 * wy + 32768) >> 16);
+		}
+	}
+	return 0;
+}
+
 void v4l2_cam_close(v4l2_cam_t *cam)
 {
 	if (!cam)

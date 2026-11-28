@@ -134,6 +134,37 @@ static inline int32_t hw_max_i32(int32_t a, int32_t b)
 	return r;
 }
 
+/* Low 32 bits of 32x32 multiply (MULL), verified on MVPU6_0226 silicon */
+static inline uint32_t hw_mull_u32(uint32_t a, uint32_t b)
+{
+	uint32_t r;
+	__asm__("mull %0, %1, %2" : "=a"(r) : "a"(a), "a"(b));
+	return r;
+}
+
+/* Signed 32x32->upper-32 multiply (MULSH), verified on MVPU6_0226 silicon */
+static inline int32_t hw_mulsh(int32_t a, int32_t b)
+{
+	int32_t res;
+	__asm__(
+		"mov.n a3, %1\n\t"
+		"mov.n a4, %2\n\t"
+		".byte 0x40, 0x23, 0xb2\n\t"
+		"mov.n %0, a2"
+		: "=&a"(res)
+		: "a"(a), "a"(b)
+		: "a2", "a3", "a4");
+	return res;
+}
+
+/* Sign-extend 8-bit lane from bit 7 (SEXT r, a, 7), verified on MVPU6_0226 */
+static inline int32_t hw_sext8(int32_t v)
+{
+	int32_t r;
+	__asm__("sext %0, %1, 7" : "=a"(r) : "a"(v));
+	return r;
+}
+
 /* Base-ISA / MVPU6 hardware integer multiply helpers */
 static inline int32_t mul_i32(int32_t a, int32_t b)
 {
@@ -233,50 +264,57 @@ static inline int64_t mul_i64(int32_t a, int32_t b)
 	return neg ? -(int64_t)res : (int64_t)res;
 }
 
-static uint32_t udiv_u32(uint32_t num, uint32_t den)
+static inline uint32_t udiv_u32(uint32_t num, uint32_t den)
 {
 	if (den == 0U)
 		return 0U;
-	uint32_t q = 0U, r = 0U;
-	for (int i = 31; i >= 0; i--) {
-		r = (r << 1) | ((num >> i) & 1U);
-		if (r >= den) {
-			r -= den;
-			q |= (1U << i);
-		}
-	}
+	uint32_t q;
+	__asm__("quou %0, %1, %2" : "=a"(q) : "a"(num), "a"(den));
 	return q;
 }
 
-static inline int8_t requant_i32_to_i8(int32_t acc, int32_t mult, int32_t shift,
-				       int32_t zp_out, int relu)
+/*
+ * Exact round-half-up (away from zero) of (acc * mult) / 2^(31 + rshift)
+ * for rshift in [0, 31], using single-cycle MVPU6_0226 MULSH (+ MULL when needed).
+ * For the common rshift >= 2 case with non-negative product, bits [31:0] are
+ * completely shifted away with zero carry, so hw_mull_u32 is omitted.
+ */
+static inline int32_t requant_scale_i32(int32_t acc, int32_t mult, int32_t rshift)
 {
-	int64_t prod = mul_i64(acc, mult);
-	int32_t total_shift = 31 + shift;
-	int64_t half = ((int64_t)1) << (total_shift - 1);
-	int64_t scaled;
-	int32_t val;
+	int32_t m_hi = hw_mulsh(acc, mult);
+	if (__builtin_expect(rshift >= 2, 1)) {
+		uint32_t r = (uint32_t)rshift;
+		uint32_t round = 1U << (r - 2U);
+		if (m_hi >= 0)
+			return (int32_t)(((uint32_t)m_hi + round) >> (r - 1U));
+		uint32_t m_lo = hw_mull_u32((uint32_t)acc, (uint32_t)mult);
+		uint32_t u_hi = (uint32_t)(~m_hi) + (m_lo == 0U ? 1U : 0U);
+		return -(int32_t)((u_hi + round) >> (r - 1U));
+	}
+	uint32_t m_lo = hw_mull_u32((uint32_t)acc, (uint32_t)mult);
+	uint32_t u_hi, u_lo, mag;
 
-	if (prod >= 0)
-		scaled = (prod + half) >> total_shift;
-	else
-		scaled = -(((-prod) + half) >> total_shift);
+	if (m_hi < 0) {
+		u_lo = 0U - m_lo;
+		u_hi = (uint32_t)(~m_hi) + (m_lo == 0U ? 1U : 0U);
+	} else {
+		u_lo = m_lo;
+		u_hi = (uint32_t)m_hi;
+	}
 
-	val = (int32_t)scaled + zp_out;
-	if (relu)
-		val = hw_max_i32(val, zp_out);
-	val = hw_max_i32(val, -128);
-	val = hw_min_i32(val, 127);
-	return (int8_t)val;
+	if (rshift == 1) {
+		mag = u_hi + (u_lo >> 31);
+	} else {
+		uint32_t sum_lo = u_lo + 0x40000000U;
+		uint32_t carry = (sum_lo < u_lo) ? 1U : 0U;
+		mag = (u_hi << 1) + (sum_lo >> 31) + (carry << 1);
+	}
+	return (m_hi < 0) ? -(int32_t)mag : (int32_t)mag;
 }
 
 static inline int8_t requant_i32_to_i8_clamp(int32_t acc, int32_t mult, int32_t rshift,
 					     int32_t zp_out, int32_t act_min, int32_t act_max)
 {
-	int64_t prod;
-	int32_t total_shift;
-	int64_t half;
-	int64_t scaled;
 	int32_t val;
 
 	if (rshift < 0) {
@@ -286,28 +324,21 @@ static inline int8_t requant_i32_to_i8_clamp(int32_t acc, int32_t mult, int32_t 
 		acc = (int32_t)((uint32_t)acc << lshift);
 		rshift = 0;
 	}
-	total_shift = 31 + rshift;
-	if (total_shift >= 63) {
+	if (rshift >= 32)
 		val = zp_out;
-	} else {
-		prod = mul_i64(acc, mult);
-		half = ((int64_t)1) << (total_shift - 1);
-		if (prod >= 0)
-			scaled = (prod + half) >> total_shift;
-		else
-			scaled = -(((-prod) + half) >> total_shift);
-		val = (int32_t)scaled + zp_out;
-	}
+	else
+		val = requant_scale_i32(acc, mult, rshift) + zp_out;
+
 	val = hw_max_i32(val, act_min);
 	val = hw_min_i32(val, act_max);
 	return (int8_t)val;
 }
 
-static __attribute__((noinline)) int8_t
-requant_one_i8_clamp(int32_t acc, int32_t mult, int32_t rshift,
-		     int32_t zp_out, int32_t act_min, int32_t act_max)
+static inline int8_t requant_i32_to_i8(int32_t acc, int32_t mult, int32_t shift,
+				       int32_t zp_out, int relu)
 {
-	return requant_i32_to_i8_clamp(acc, mult, rshift, zp_out, act_min, act_max);
+	int32_t act_min = relu ? hw_max_i32(zp_out, -128) : -128;
+	return requant_i32_to_i8_clamp(acc, mult, shift, zp_out, act_min, 127);
 }
 
 /* Pure IEEE-754 single-precision float arithmetic in integer regs (no libgcc needed) */
@@ -565,6 +596,41 @@ static uint16_t handle_cmd_copy_shared(const uint32_t *da, const uint32_t *sz,
 	return 22;
 }
 
+static inline void unpack_i8_raw(const int8_t *src, int16_t *dst, uint32_t len)
+{
+	if (len == 3U) {
+		dst[0] = (int16_t)src[0];
+		dst[1] = (int16_t)src[1];
+		dst[2] = (int16_t)src[2];
+		return;
+	}
+	if (len == 9U) {
+		dst[0] = (int16_t)src[0];
+		dst[1] = (int16_t)src[1];
+		dst[2] = (int16_t)src[2];
+		dst[3] = (int16_t)src[3];
+		dst[4] = (int16_t)src[4];
+		dst[5] = (int16_t)src[5];
+		dst[6] = (int16_t)src[6];
+		dst[7] = (int16_t)src[7];
+		dst[8] = (int16_t)src[8];
+		return;
+	}
+	uint32_t i = 0;
+	if (((uintptr_t)src & 3U) == 0U) {
+		const uint32_t *s32 = (const uint32_t *)src;
+		for (; i + 4U <= len; i += 4U) {
+			uint32_t w = *s32++;
+			dst[i + 0U] = (int16_t)hw_sext8((int32_t)w);
+			dst[i + 1U] = (int16_t)hw_sext8((int32_t)(w >> 8));
+			dst[i + 2U] = (int16_t)hw_sext8((int32_t)(w >> 16));
+			dst[i + 3U] = (int16_t)hw_sext8((int32_t)(w >> 24));
+		}
+	}
+	for (; i < len; i++)
+		dst[i] = (int16_t)src[i];
+}
+
 static inline void unpack_i8_sub_zp(const int8_t *src, int16_t *dst, uint32_t len, int32_t zp)
 {
 	uint32_t i = 0;
@@ -572,131 +638,73 @@ static inline void unpack_i8_sub_zp(const int8_t *src, int16_t *dst, uint32_t le
 		const uint32_t *s32 = (const uint32_t *)src;
 		for (; i + 4U <= len; i += 4U) {
 			uint32_t w = *s32++;
-			dst[i + 0U] = (int16_t)((int32_t)(int8_t)(uint8_t)w - zp);
-			dst[i + 1U] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 8) - zp);
-			dst[i + 2U] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 16) - zp);
-			dst[i + 3U] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 24) - zp);
+			dst[i + 0U] = (int16_t)(hw_sext8((int32_t)w) - zp);
+			dst[i + 1U] = (int16_t)(hw_sext8((int32_t)(w >> 8)) - zp);
+			dst[i + 2U] = (int16_t)(hw_sext8((int32_t)(w >> 16)) - zp);
+			dst[i + 3U] = (int16_t)(hw_sext8((int32_t)(w >> 24)) - zp);
 		}
 	}
 	for (; i < len; i++)
 		dst[i] = (int16_t)((int32_t)src[i] - zp);
 }
 
+extern void requant_row_i32_to_i8_asm(const int32_t *src, int8_t *dst, uint32_t len,
+				      int32_t mult, int32_t rshift, int32_t zp_out,
+				      int32_t act_min, int32_t act_max);
+
 static inline void requant_row_i32_to_i8(const int32_t *src, int8_t *dst, uint32_t len,
 					 int32_t mult, int32_t shift, int32_t zp_out, int relu)
 {
-	uint32_t c = 0;
-	if (((uintptr_t)dst & 3U) == 0U) {
-		uint32_t *d32 = (uint32_t *)dst;
-		for (; c + 4U <= len; c += 4U) {
-			uint32_t b0 = (uint8_t)requant_i32_to_i8(src[c + 0U], mult, shift, zp_out, relu);
-			uint32_t b1 = (uint8_t)requant_i32_to_i8(src[c + 1U], mult, shift, zp_out, relu);
-			uint32_t b2 = (uint8_t)requant_i32_to_i8(src[c + 2U], mult, shift, zp_out, relu);
-			uint32_t b3 = (uint8_t)requant_i32_to_i8(src[c + 3U], mult, shift, zp_out, relu);
-			*d32++ = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-		}
-	}
-	for (; c < len; c++)
-		dst[c] = requant_i32_to_i8(src[c], mult, shift, zp_out, relu);
+	int32_t act_min = relu ? hw_max_i32(zp_out, -128) : -128;
+	requant_row_i32_to_i8_asm(src, dst, len, mult, shift, zp_out, act_min, 127);
 }
+
+extern void requant_row_i32_to_i8_per_ch_asm(const int32_t *src, int8_t *dst, uint32_t len,
+					     const int32_t *qparams, int32_t zp_out,
+					     int32_t act_min, int32_t act_max);
 
 static inline void requant_row_i32_to_i8_per_ch(const int32_t *src, int8_t *dst, uint32_t len,
 						const int32_t *qparams, int32_t zp_out,
 						int32_t act_min, int32_t act_max)
 {
-	uint32_t c = 0;
-	if (((uintptr_t)dst & 3U) == 0U) {
-		uint32_t *d32 = (uint32_t *)dst;
-		for (; c + 4U <= len; c += 4U) {
-			uint32_t q = c << 1;
-			uint32_t b0 = (uint8_t)requant_one_i8_clamp(src[c + 0U], qparams[q + 0U], qparams[q + 1U], zp_out, act_min, act_max);
-			uint32_t b1 = (uint8_t)requant_one_i8_clamp(src[c + 1U], qparams[q + 2U], qparams[q + 3U], zp_out, act_min, act_max);
-			uint32_t b2 = (uint8_t)requant_one_i8_clamp(src[c + 2U], qparams[q + 4U], qparams[q + 5U], zp_out, act_min, act_max);
-			uint32_t b3 = (uint8_t)requant_one_i8_clamp(src[c + 3U], qparams[q + 6U], qparams[q + 7U], zp_out, act_min, act_max);
-			*d32++ = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-		}
-	}
-	for (; c < len; c++) {
-		uint32_t q = c << 1;
-		dst[c] = requant_one_i8_clamp(src[c], qparams[q], qparams[q + 1U], zp_out, act_min, act_max);
-	}
+	requant_row_i32_to_i8_per_ch_asm(src, dst, len, qparams, zp_out, act_min, act_max);
 }
 
-/*
- * Zero-spill 2x2 signed int16 TCM micro-kernel (fits completely in call0 GPRs,
- * keeping all inner-loop loads in 1-cycle TCM with zero DRAM stack traffic).
- */
-static __attribute__((noinline)) void
-tcm_dot_2x2(const int16_t *a0, const int16_t *a1,
-	    const int16_t *b0, const int16_t *b1,
-	    uint32_t bk, int32_t *cr0, int32_t *cr1)
-{
-	int32_t acc00 = cr0[0];
-	int32_t acc01 = cr0[1];
-	int32_t acc10 = cr1[0];
-	int32_t acc11 = cr1[1];
-	const int16_t *a0_end4 = a0 + (bk & ~3U);
-	const int16_t *a0_end = a0 + bk;
+extern void tcm_dw1x3_row_asm(const int16_t *r, const int16_t *f,
+			      const int32_t *acc_in, int32_t *acc_out, uint32_t in_c);
 
-	while (a0 < a0_end4) {
-		int32_t va0 = a0[0], va1 = a1[0], vb0 = b0[0], vb1 = b1[0];
-		acc00 += hw_mul16s(va0, vb0);
-		acc10 += hw_mul16s(va1, vb0);
-		acc01 += hw_mul16s(va0, vb1);
-		acc11 += hw_mul16s(va1, vb1);
+extern void tcm_dw3x3_pixel_asm(const int16_t *r0, const int16_t *r1, const int16_t *r2,
+				const int16_t *F_packed, const int32_t *bias_tcm,
+				int32_t *C_tcm, uint32_t in_c);
 
-		va0 = a0[1]; va1 = a1[1]; vb0 = b0[1]; vb1 = b1[1];
-		acc00 += hw_mul16s(va0, vb0);
-		acc10 += hw_mul16s(va1, vb0);
-		acc01 += hw_mul16s(va0, vb1);
-		acc11 += hw_mul16s(va1, vb1);
-
-		va0 = a0[2]; va1 = a1[2]; vb0 = b0[2]; vb1 = b1[2];
-		acc00 += hw_mul16s(va0, vb0);
-		acc10 += hw_mul16s(va1, vb0);
-		acc01 += hw_mul16s(va0, vb1);
-		acc11 += hw_mul16s(va1, vb1);
-
-		va0 = a0[3]; va1 = a1[3]; vb0 = b0[3]; vb1 = b1[3];
-		acc00 += hw_mul16s(va0, vb0);
-		acc10 += hw_mul16s(va1, vb0);
-		acc01 += hw_mul16s(va0, vb1);
-		acc11 += hw_mul16s(va1, vb1);
-
-		a0 += 4;
-		a1 += 4;
-		b0 += 4;
-		b1 += 4;
-	}
-	while (a0 < a0_end) {
-		int32_t va0 = *a0++;
-		int32_t va1 = *a1++;
-		int32_t vb0 = *b0++;
-		int32_t vb1 = *b1++;
-		acc00 += hw_mul16s(va0, vb0);
-		acc10 += hw_mul16s(va1, vb0);
-		acc01 += hw_mul16s(va0, vb1);
-		acc11 += hw_mul16s(va1, vb1);
-	}
-	cr0[0] = acc00;
-	cr0[1] = acc01;
-	cr1[0] = acc10;
-	cr1[1] = acc11;
-}
+extern void tcm_gemm_2x2_pair_asm(const int16_t *a0, const int16_t *a1,
+				   const int16_t *B_tcm, uint32_t bk,
+				   int32_t *cr0, int32_t *cr1, uint32_t bn_pairs);
 
 static __attribute__((noinline)) int32_t
 tcm_dot_1x1(const int16_t *ap, const int16_t *bp, uint32_t bk, int32_t acc)
 {
+	const int16_t *ap_end4 = ap + (bk & ~3U);
 	const int16_t *ap_end = ap + bk;
+	while (ap < ap_end4) {
+		int32_t a0 = ap[0], b0 = bp[0], a1 = ap[1], b1 = bp[1];
+		int32_t p0 = hw_mul16s(a0, b0), p1 = hw_mul16s(a1, b1);
+		int32_t a2 = ap[2], b2 = bp[2], a3 = ap[3], b3 = bp[3];
+		int32_t p2 = hw_mul16s(a2, b2), p3 = hw_mul16s(a3, b3);
+		acc += p0 + p1 + p2 + p3;
+		ap += 4;
+		bp += 4;
+	}
 	while (ap < ap_end)
 		acc += hw_mul16s(*ap++, *bp++);
 	return acc;
 }
 
-/* TCM tile helper: 2x2 zero-spill signed int16 dot-product accumulate C[r,c] += A[r,:] . B[c,:] */
+/* TCM tile helper: assembly 2x2 outer-column kernel + 1x1 tail for signed int16 */
 static void gemm_i16_tcm_accum(const int16_t *A_tcm, const int16_t *B_tcm,
 			       int32_t *C_tcm, uint32_t bm, uint32_t bn, uint32_t bk)
 {
+	uint32_t bn_pairs = bn >> 1;
 	uint32_t r = 0;
 	for (; r + 2U <= bm; r += 2U) {
 		const int16_t *a0p = A_tcm + umul_u32(r, bk);
@@ -704,12 +712,10 @@ static void gemm_i16_tcm_accum(const int16_t *A_tcm, const int16_t *B_tcm,
 		int32_t *cr0 = C_tcm + umul_u32(r, bn);
 		int32_t *cr1 = cr0 + bn;
 
-		uint32_t c = 0;
-		for (; c + 2U <= bn; c += 2U) {
-			const int16_t *b0p = B_tcm + umul_u32(c, bk);
-			tcm_dot_2x2(a0p, a1p, b0p, b0p + bk, bk, cr0 + c, cr1 + c);
-		}
-		for (; c < bn; c++) {
+		if (bn_pairs)
+			tcm_gemm_2x2_pair_asm(a0p, a1p, B_tcm, bk, cr0, cr1, bn_pairs);
+		if (bn & 1U) {
+			uint32_t c = bn - 1U;
 			const int16_t *bp = B_tcm + umul_u32(c, bk);
 			cr0[c] = tcm_dot_1x1(a0p, bp, bk, cr0[c]);
 			cr1[c] = tcm_dot_1x1(a1p, bp, bk, cr1[c]);
@@ -735,13 +741,13 @@ static void pack_B_tcm_tile(const int8_t *B, int16_t *B_tcm,
 			const uint32_t *b32 = (const uint32_t *)br;
 			for (; c + 4U <= bn; c += 4U) {
 				uint32_t w = *b32++;
-				bt[0] = (int16_t)((int32_t)(int8_t)(uint8_t)w - zp_b);
+				bt[0] = (int16_t)(hw_sext8((int32_t)w) - zp_b);
 				bt += bk;
-				bt[0] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 8) - zp_b);
+				bt[0] = (int16_t)(hw_sext8((int32_t)(w >> 8)) - zp_b);
 				bt += bk;
-				bt[0] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 16) - zp_b);
+				bt[0] = (int16_t)(hw_sext8((int32_t)(w >> 16)) - zp_b);
 				bt += bk;
-				bt[0] = (int16_t)((int32_t)(int8_t)(uint8_t)(w >> 24) - zp_b);
+				bt[0] = (int16_t)(hw_sext8((int32_t)(w >> 24)) - zp_b);
 				bt += bk;
 			}
 		}
@@ -808,18 +814,37 @@ static uint16_t run_gemm_i8_core(const struct apu_gemm_i8_args *args,
 		       args->zp_b >= -32640 && args->zp_b <= 32639);
 
 	if (use_tcm) {
-		/* Scratch strictly within lower 120 KiB [0x00000..0x1DFFF] so [0x1E000..0x1FFFF] stack + upper 128 KiB ping-pong stay untouched */
+		/* Scratch strictly within lower 115 KiB [0x00000..0x1CBFF] so [0x1E000..0x1FFFF] stack + upper 128 KiB ping-pong stay untouched */
 		enum { TM = 32U, TN = 32U, TK = 256U };
-		int16_t *A_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
-		int16_t *B_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x04000U);
-		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x08000U);
-		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x09000U);
-		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x09400U);
+		int16_t *B_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);   /* 64 KiB = 32768 i16 */
+		int16_t *A_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x10000U);   /* 32 KiB = 16384 i16 */
+		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18000U);   /* 16 KiB =  4096 i32 */
+		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x1C000U);   /*  1 KiB =  256 i32 */
+		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x1C400U); /*  2 KiB =  512 i32 */
 
 		if (k <= TK) {
+			uint32_t k_nz = (k > 0U) ? k : 1U;
+			uint32_t tn_max = udiv_u32(32768U, k_nz);
+			if (tn_max > n)
+				tn_max = n;
+			if (tn_max > 256U)
+				tn_max = 256U;
+			if (tn_max == 0U)
+				tn_max = 1U;
+			uint32_t tm_max = udiv_u32(16384U, k_nz);
+			uint32_t tm_c = udiv_u32(4096U, tn_max);
+			if (tm_c < tm_max)
+				tm_max = tm_c;
+			if (tm_max > 64U)
+				tm_max = 64U;
+			if (tm_max >= 2U)
+				tm_max &= ~1U;
+			else
+				tm_max = 1U;
+
 			/* Outer-N hoists B/bias/qparams unpack once per N-tile across all M-tiles */
-			for (uint32_t n0 = 0; n0 < n; n0 += TN) {
-				uint32_t bn = (n - n0 < TN) ? (n - n0) : TN;
+			for (uint32_t n0 = 0; n0 < n; n0 += tn_max) {
+				uint32_t bn = (n - n0 < tn_max) ? (n - n0) : tn_max;
 				for (uint32_t c = 0; c < bn; c++) {
 					bias_tcm[c] = bias ? bias[n0 + c] : 0;
 					if (qparams) {
@@ -829,8 +854,8 @@ static uint16_t run_gemm_i8_core(const struct apu_gemm_i8_args *args,
 				}
 				pack_B_tcm_tile(B, B_tcm, 0U, k, n0, bn, n, args->zp_b);
 
-				for (uint32_t m0 = 0; m0 < m; m0 += TM) {
-					uint32_t bm = (m - m0 < TM) ? (m - m0) : TM;
+				for (uint32_t m0 = 0; m0 < m; m0 += tm_max) {
+					uint32_t bm = (m - m0 < tm_max) ? (m - m0) : tm_max;
 					for (uint32_t r = 0; r < bm; r++) {
 						int32_t *cr = C_tcm + umul_u32(r, bn);
 						const int8_t *ar = A + umul_u32(m0 + r, k);
@@ -1063,6 +1088,285 @@ static uint16_t handle_cmd_gemm_f32(const uint8_t *in, uint16_t size_in,
 	return 0;
 }
 
+struct conv2d_u32 {
+	uint32_t in_h;
+	uint32_t in_w;
+	uint32_t in_c;
+	uint32_t out_h;
+	uint32_t out_w;
+	uint32_t out_c;
+	uint32_t kh;
+	uint32_t kw;
+	uint32_t stride_h;
+	uint32_t stride_w;
+	uint32_t pad_top;
+	uint32_t pad_left;
+	int32_t zp_in;
+	int32_t zp_filt;
+	int32_t zp_out;
+	int32_t mult;
+	int32_t shift;
+};
+
+static __attribute__((noinline)) void
+run_conv2d_dense_tcm(const struct conv2d_u32 *ap,
+		     const int8_t *inp, const int8_t *flt, int8_t *dst,
+		     const int32_t *bias, const int32_t *qparams,
+		     uint32_t in_row_stride, uint32_t patch_k, int relu, int per_ch)
+{
+	uint32_t out_ch = ap->out_c;
+	uint32_t toc_max = udiv_u32(32768U, patch_k);
+	if (toc_max > out_ch)
+		toc_max = out_ch;
+	if (toc_max > 256U)
+		toc_max = 256U;
+	if (toc_max == 0U)
+		toc_max = 1U;
+	uint32_t bp_max = udiv_u32(16384U, patch_k);
+	uint32_t bp_c = udiv_u32(4096U, toc_max);
+	if (bp_c < bp_max)
+		bp_max = bp_c;
+	if (bp_max > 64U)
+		bp_max = 64U;
+	if (bp_max >= 2U)
+		bp_max &= ~1U;
+	else
+		bp_max = 1U;
+
+	/* Strictly within lower 116 KiB [0x00000..0x1CFFF] */
+	int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);       /* 64 KiB */
+	int16_t *P_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x10000U);       /* 32 KiB */
+	int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18000U);       /* 16 KiB */
+	int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x1C000U);    /*  1 KiB */
+	int32_t *bias_int_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x1C400U);/*  1 KiB */
+	int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x1C800U);  /*  2 KiB */
+	uint32_t total_pix = umul_u32(ap->out_h, ap->out_w);
+	uint32_t kw_ic = umul_u32(ap->kw, ap->in_c);
+	uint32_t kh = ap->kh, kw = ap->kw, in_h = ap->in_h, in_w = ap->in_w, in_c = ap->in_c;
+	uint32_t stride_h = ap->stride_h, stride_w = ap->stride_w, out_w = ap->out_w;
+	int32_t pad_top = (int32_t)ap->pad_top, pad_left = (int32_t)ap->pad_left;
+	int32_t zp_in = ap->zp_in, zp_filt = ap->zp_filt;
+	int32_t zp_out = ap->zp_out, mult = ap->mult, shift = ap->shift;
+	int fold_zp = (zp_filt == 0);
+
+	/* For standalone DRAM CONV2D calls, stage inp once into unused upper 128 KiB TCM */
+	uint32_t inp_bytes = umul_u32(in_h, in_row_stride);
+	if ((uintptr_t)inp < APU_TCM_BASE && (uintptr_t)dst < APU_TCM_BASE && inp_bytes <= 0x20000U) {
+		int8_t *inp_tcm = (int8_t *)(uintptr_t)(APU_TCM_BASE + 0x20000U);
+		mem_copy_u8((uint8_t *)inp_tcm, (const uint8_t *)inp, inp_bytes);
+		inp = inp_tcm;
+	}
+
+	for (uint32_t oc0 = 0; oc0 < out_ch; oc0 += toc_max) {
+		uint32_t boc = (out_ch - oc0 < toc_max) ? (out_ch - oc0) : toc_max;
+
+		for (uint32_t c = 0; c < boc; c++) {
+			int32_t bv = bias ? bias[oc0 + c] : 0;
+			bias_tcm[c] = bv;
+			if (qparams) {
+				qparam_tcm[c * 2U + 0U] = qparams[(oc0 + c) * 2U + 0U];
+				qparam_tcm[c * 2U + 1U] = qparams[(oc0 + c) * 2U + 1U];
+			}
+			const int8_t *fr = flt + umul_u32(oc0 + c, patch_k);
+			int16_t *ft = F_tcm + umul_u32(c, patch_k);
+			unpack_i8_sub_zp(fr, ft, patch_k, zp_filt);
+			if (fold_zp) {
+				int32_t f_sum = 0;
+				for (uint32_t k = 0; k < patch_k; k++)
+					f_sum += ft[k];
+				bias_int_tcm[c] = bv - mul_i32(zp_in, f_sum);
+			}
+		}
+
+		uint32_t oy = 0, ox = 0;
+		for (uint32_t pix = 0; pix < total_pix; ) {
+			uint32_t bp = (total_pix - pix < bp_max) ? (total_pix - pix) : bp_max;
+
+			for (uint32_t k_idx = 0; k_idx < bp; k_idx++) {
+				int32_t iy0 = (int32_t)umul_u32(oy, stride_h) - pad_top;
+				int32_t ix0 = (int32_t)umul_u32(ox, stride_w) - pad_left;
+				int16_t *pt = P_tcm + umul_u32(k_idx, patch_k);
+				int32_t *cr = C_tcm + umul_u32(k_idx, boc);
+
+				if (fold_zp &&
+				    iy0 >= 0 && (uint32_t)iy0 + kh <= in_h &&
+				    ix0 >= 0 && (uint32_t)ix0 + kw <= in_w) {
+					const int8_t *in_row = inp +
+						umul_u32((uint32_t)iy0, in_row_stride) +
+						umul_u32((uint32_t)ix0, in_c);
+					uint32_t pos = 0;
+					for (uint32_t ky = 0; ky < kh; ky++) {
+						unpack_i8_raw(in_row, pt + pos, kw_ic);
+						in_row += in_row_stride;
+						pos += kw_ic;
+					}
+					for (uint32_t c = 0; c < boc; c++)
+						cr[c] = bias_int_tcm[c];
+				} else {
+					uint32_t pos = 0;
+
+					for (uint32_t ky = 0; ky < kh; ky++) {
+						int32_t iy = iy0 + (int32_t)ky;
+						if (iy < 0 || (uint32_t)iy >= in_h) {
+							for (uint32_t z = 0; z < kw_ic; z++)
+								pt[pos++] = 0;
+							continue;
+						}
+						uint32_t in_y_off = umul_u32((uint32_t)iy, in_row_stride);
+						for (uint32_t kx = 0; kx < kw; kx++) {
+							int32_t ix = ix0 + (int32_t)kx;
+							if (ix < 0 || (uint32_t)ix >= in_w) {
+								for (uint32_t ic = 0; ic < in_c; ic++)
+									pt[pos++] = 0;
+								continue;
+							}
+							const int8_t *in_px = inp + in_y_off + umul_u32((uint32_t)ix, in_c);
+							if (in_c == 1U) {
+								pt[pos] = (int16_t)((int32_t)in_px[0] - zp_in);
+							} else if (in_c == 3U) {
+								pt[pos + 0U] = (int16_t)((int32_t)in_px[0] - zp_in);
+								pt[pos + 1U] = (int16_t)((int32_t)in_px[1] - zp_in);
+								pt[pos + 2U] = (int16_t)((int32_t)in_px[2] - zp_in);
+							} else {
+								unpack_i8_sub_zp(in_px, pt + pos, in_c, zp_in);
+							}
+							pos += in_c;
+						}
+					}
+					for (uint32_t c = 0; c < boc; c++)
+						cr[c] = bias_tcm[c];
+				}
+
+				if (++ox == out_w) {
+					ox = 0;
+					oy++;
+				}
+			}
+
+			gemm_i16_tcm_accum(P_tcm, F_tcm, C_tcm, bp, boc, patch_k);
+
+			for (uint32_t k_idx = 0; k_idx < bp; k_idx++) {
+				const int32_t *cr = C_tcm + umul_u32(k_idx, boc);
+				int8_t *dp = dst + umul_u32(pix + k_idx, out_ch) + oc0;
+				if (per_ch)
+					requant_row_i32_to_i8_per_ch(cr, dp, boc, qparam_tcm,
+								     zp_out, mult, shift);
+				else
+					requant_row_i32_to_i8(cr, dp, boc, mult,
+							      shift, zp_out, relu);
+			}
+
+			pix += bp;
+		}
+	}
+}
+
+static __attribute__((noinline)) void
+run_conv2d_dw_tcm(const struct conv2d_u32 *ap,
+		  const int8_t *inp, const int8_t *flt, int8_t *dst,
+		  const int32_t *bias, const int32_t *qparams,
+		  uint32_t flt_elems, uint32_t in_row_stride, uint32_t out_row_stride,
+		  int relu, int per_ch)
+{
+	int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
+	int16_t *F_packed = F_tcm + 0x2000U;
+	int16_t *R_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x08000U);
+	int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18000U);
+	int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18400U);
+	int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18800U);
+	uint32_t in_c = ap->in_c, kh = ap->kh, kw = ap->kw;
+	uint32_t in_h = ap->in_h, in_w = ap->in_w, out_h = ap->out_h, out_w = ap->out_w;
+	uint32_t stride_h = ap->stride_h, stride_w = ap->stride_w;
+	int32_t pad_top = (int32_t)ap->pad_top, pad_left = (int32_t)ap->pad_left;
+	int32_t zp_in = ap->zp_in, zp_filt = ap->zp_filt;
+	int32_t zp_out = ap->zp_out, mult = ap->mult, shift = ap->shift;
+	uint32_t kw_ic = umul_u32(kw, in_c);
+	int32_t slot_iy[25];
+	const int16_t *r_rows[25];
+	for (uint32_t k = 0; k < 25U; k++)
+		slot_iy[k] = -999;
+
+	unpack_i8_sub_zp(flt, F_tcm, flt_elems, zp_filt);
+	if (kh == 3U && kw == 3U) {
+		for (uint32_t oc = 0; oc < in_c; oc++) {
+			int16_t *fp = F_packed + umul_u32(oc, 9U);
+			for (uint32_t k = 0; k < 9U; k++)
+				fp[k] = F_tcm[umul_u32(k, in_c) + oc];
+		}
+	}
+	for (uint32_t oc = 0; oc < in_c; oc++) {
+		bias_tcm[oc] = bias ? bias[oc] : 0;
+		if (qparams) {
+			qparam_tcm[oc * 2U + 0U] = qparams[oc * 2U + 0U];
+			qparam_tcm[oc * 2U + 1U] = qparams[oc * 2U + 1U];
+		}
+	}
+
+	for (uint32_t oy = 0; oy < out_h; oy++) {
+		int32_t iy0 = (int32_t)umul_u32(oy, stride_h) - pad_top;
+		for (uint32_t ky = 0; ky < kh; ky++) {
+			int32_t iy = iy0 + (int32_t)ky;
+			if (iy < 0 || (uint32_t)iy >= in_h) {
+				r_rows[ky] = NULL;
+				continue;
+			}
+			uint32_t slot = udiv_u32((uint32_t)iy, kh);
+			slot = (uint32_t)iy - umul_u32(slot, kh);
+			int16_t *row_tcm = R_tcm + umul_u32(slot, in_row_stride);
+			r_rows[ky] = row_tcm;
+			if (slot_iy[slot] != iy) {
+				slot_iy[slot] = iy;
+				const int8_t *in_row = inp + umul_u32((uint32_t)iy, in_row_stride);
+				unpack_i8_sub_zp(in_row, row_tcm, in_row_stride, zp_in);
+			}
+		}
+
+		for (uint32_t ox = 0; ox < out_w; ox++) {
+			int32_t ix0 = (int32_t)umul_u32(ox, stride_w) - pad_left;
+			if (kh == 3U && kw == 3U && r_rows[0] && r_rows[1] && r_rows[2] &&
+			    ix0 >= 0 && (uint32_t)(ix0 + 3) <= in_w) {
+				uint32_t xoff = umul_u32((uint32_t)ix0, in_c);
+				tcm_dw3x3_pixel_asm(r_rows[0] + xoff, r_rows[1] + xoff, r_rows[2] + xoff,
+						    F_packed, bias_tcm, C_tcm, in_c);
+			} else {
+				for (uint32_t oc = 0; oc < in_c; oc++)
+					C_tcm[oc] = bias_tcm[oc];
+
+				for (uint32_t ky = 0; ky < kh; ky++) {
+					const int16_t *row_tcm = r_rows[ky];
+					if (!row_tcm)
+						continue;
+					const int16_t *f_ky = F_tcm + umul_u32(ky, kw_ic);
+					for (uint32_t kx = 0; kx < kw; kx++) {
+						int32_t ix = ix0 + (int32_t)kx;
+						if (ix < 0 || (uint32_t)ix >= in_w)
+							continue;
+						const int16_t *rp = row_tcm + umul_u32((uint32_t)ix, in_c);
+						const int16_t *fp = f_ky + umul_u32(kx, in_c);
+						uint32_t oc = 0;
+						for (; oc + 4U <= in_c; oc += 4U) {
+							C_tcm[oc + 0U] += hw_mul16s(rp[oc + 0U], fp[oc + 0U]);
+							C_tcm[oc + 1U] += hw_mul16s(rp[oc + 1U], fp[oc + 1U]);
+							C_tcm[oc + 2U] += hw_mul16s(rp[oc + 2U], fp[oc + 2U]);
+							C_tcm[oc + 3U] += hw_mul16s(rp[oc + 3U], fp[oc + 3U]);
+						}
+						for (; oc < in_c; oc++)
+							C_tcm[oc] += hw_mul16s(rp[oc], fp[oc]);
+					}
+				}
+			}
+
+			int8_t *dp = dst + umul_u32(oy, out_row_stride) + umul_u32(ox, in_c);
+			if (per_ch)
+				requant_row_i32_to_i8_per_ch(C_tcm, dp, in_c, qparam_tcm,
+							     zp_out, mult, shift);
+			else
+				requant_row_i32_to_i8(C_tcm, dp, in_c, mult,
+						      shift, zp_out, relu);
+		}
+	}
+}
+
 static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 				   const int8_t *inp, const int8_t *flt, int8_t *dst,
 				   const int32_t *bias, const int32_t *qparams, int depthwise)
@@ -1090,207 +1394,35 @@ static uint16_t run_conv2d_i8_core(const struct apu_conv2d_i8_args *args_in,
 	int zp_ok = (args.zp_in >= -32640 && args.zp_in <= 32639 &&
 		     args.zp_filt >= -32640 && args.zp_filt <= 32639);
 
+	struct conv2d_u32 uargs = {
+		.in_h = args.in_h,
+		.in_w = args.in_w,
+		.in_c = args.in_c,
+		.out_h = args.out_h,
+		.out_w = args.out_w,
+		.out_c = args.out_c,
+		.kh = args.kh,
+		.kw = args.kw,
+		.stride_h = args.stride_h,
+		.stride_w = args.stride_w,
+		.pad_top = args.pad_top,
+		.pad_left = args.pad_left,
+		.zp_in = args.zp_in,
+		.zp_filt = args.zp_filt,
+		.zp_out = args.zp_out,
+		.mult = args.mult,
+		.shift = args.shift,
+	};
+
 	if (!depthwise && zp_ok && patch_k > 0U && patch_k <= 2048U) {
-		uint32_t toc_max = udiv_u32(32768U, patch_k);
-		if (toc_max > 32U)
-			toc_max = 32U;
-		if (toc_max == 0U)
-			toc_max = 1U;
-		uint32_t bp_max = udiv_u32(8192U, patch_k);
-		if (bp_max > 32U)
-			bp_max = 32U;
-		if (bp_max == 0U)
-			bp_max = 1U;
-
-		int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
-		int16_t *P_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x10000U);
-		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x14000U);
-		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x15000U);
-		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x15400U);
-		uint32_t total_pix = umul_u32(args.out_h, args.out_w);
-		uint32_t kw_ic = umul_u32(args.kw, args.in_c);
-
-		for (uint32_t oc0 = 0; oc0 < out_ch; oc0 += toc_max) {
-			uint32_t boc = (out_ch - oc0 < toc_max) ? (out_ch - oc0) : toc_max;
-
-			for (uint32_t c = 0; c < boc; c++) {
-				bias_tcm[c] = bias ? bias[oc0 + c] : 0;
-				if (qparams) {
-					qparam_tcm[c * 2U + 0U] = qparams[(oc0 + c) * 2U + 0U];
-					qparam_tcm[c * 2U + 1U] = qparams[(oc0 + c) * 2U + 1U];
-				}
-				const int8_t *fr = flt + umul_u32(oc0 + c, patch_k);
-				int16_t *ft = F_tcm + umul_u32(c, patch_k);
-				unpack_i8_sub_zp(fr, ft, patch_k, args.zp_filt);
-			}
-
-			uint32_t oy = 0, ox = 0;
-			for (uint32_t pix = 0; pix < total_pix; ) {
-				uint32_t bp = (total_pix - pix < bp_max) ? (total_pix - pix) : bp_max;
-
-				for (uint32_t k_idx = 0; k_idx < bp; k_idx++) {
-					int32_t iy0 = (int32_t)umul_u32(oy, args.stride_h) - (int32_t)args.pad_top;
-					int32_t ix0 = (int32_t)umul_u32(ox, args.stride_w) - (int32_t)args.pad_left;
-					int16_t *pt = P_tcm + umul_u32(k_idx, patch_k);
-					uint32_t pos = 0;
-
-					for (uint32_t ky = 0; ky < args.kh; ky++) {
-						int32_t iy = iy0 + (int32_t)ky;
-						if (iy < 0 || (uint32_t)iy >= args.in_h) {
-							for (uint32_t z = 0; z < kw_ic; z++)
-								pt[pos++] = 0;
-							continue;
-						}
-						uint32_t in_y_off = umul_u32((uint32_t)iy, in_row_stride);
-						for (uint32_t kx = 0; kx < args.kw; kx++) {
-							int32_t ix = ix0 + (int32_t)kx;
-							if (ix < 0 || (uint32_t)ix >= args.in_w) {
-								for (uint32_t ic = 0; ic < args.in_c; ic++)
-									pt[pos++] = 0;
-								continue;
-							}
-							const int8_t *in_px = inp + in_y_off + umul_u32((uint32_t)ix, args.in_c);
-							if (args.in_c == 1U)
-								pt[pos] = (int16_t)((int32_t)in_px[0] - args.zp_in);
-							else
-								unpack_i8_sub_zp(in_px, pt + pos, args.in_c, args.zp_in);
-							pos += args.in_c;
-						}
-					}
-
-					int32_t *cr = C_tcm + umul_u32(k_idx, boc);
-					for (uint32_t c = 0; c < boc; c++)
-						cr[c] = bias_tcm[c];
-
-					if (++ox == args.out_w) {
-						ox = 0;
-						oy++;
-					}
-				}
-
-				gemm_i16_tcm_accum(P_tcm, F_tcm, C_tcm, bp, boc, patch_k);
-
-				for (uint32_t k_idx = 0; k_idx < bp; k_idx++) {
-					const int32_t *cr = C_tcm + umul_u32(k_idx, boc);
-					int8_t *dp = dst + umul_u32(pix + k_idx, out_ch) + oc0;
-					if (per_ch)
-						requant_row_i32_to_i8_per_ch(cr, dp, boc, qparam_tcm,
-									     args.zp_out, args.mult, args.shift);
-					else
-						requant_row_i32_to_i8(cr, dp, boc, args.mult,
-								      args.shift, args.zp_out, relu);
-				}
-
-				pix += bp;
-			}
-		}
+		run_conv2d_dense_tcm(&uargs, inp, flt, dst, bias, qparams,
+				     in_row_stride, patch_k, relu, per_ch);
 	} else if (depthwise && zp_ok &&
 		   umul_u32(args.kh, args.kw) <= 25U && args.in_c <= 256U &&
 		   umul_u32(umul_u32(args.kh, args.kw), args.in_c) <= 16384U &&
 		   umul_u32(args.kh, in_row_stride) <= 32768U) {
-		int16_t *F_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x00000U);
-		int16_t *R_tcm = (int16_t *)(uintptr_t)(APU_TCM_BASE + 0x08000U);
-		int32_t *C_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18000U);
-		int32_t *bias_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18400U);
-		int32_t *qparam_tcm = (int32_t *)(uintptr_t)(APU_TCM_BASE + 0x18800U);
-		uint32_t in_c = args.in_c;
-		uint32_t kw_ic = umul_u32(args.kw, in_c);
-		int32_t slot_iy[25];
-		const int16_t *r_rows[25];
-		for (uint32_t k = 0; k < 25U; k++)
-			slot_iy[k] = -999;
-
-		unpack_i8_sub_zp(flt, F_tcm, flt_elems, args.zp_filt);
-		for (uint32_t oc = 0; oc < in_c; oc++) {
-			bias_tcm[oc] = bias ? bias[oc] : 0;
-			if (qparams) {
-				qparam_tcm[oc * 2U + 0U] = qparams[oc * 2U + 0U];
-				qparam_tcm[oc * 2U + 1U] = qparams[oc * 2U + 1U];
-			}
-		}
-
-		for (uint32_t oy = 0; oy < args.out_h; oy++) {
-			int32_t iy0 = (int32_t)umul_u32(oy, args.stride_h) - (int32_t)args.pad_top;
-			for (uint32_t ky = 0; ky < args.kh; ky++) {
-				int32_t iy = iy0 + (int32_t)ky;
-				if (iy < 0 || (uint32_t)iy >= args.in_h) {
-					r_rows[ky] = NULL;
-					continue;
-				}
-				uint32_t slot = udiv_u32((uint32_t)iy, args.kh);
-				slot = (uint32_t)iy - umul_u32(slot, args.kh);
-				int16_t *row_tcm = R_tcm + umul_u32(slot, in_row_stride);
-				r_rows[ky] = row_tcm;
-				if (slot_iy[slot] != iy) {
-					slot_iy[slot] = iy;
-					const int8_t *in_row = inp + umul_u32((uint32_t)iy, in_row_stride);
-					unpack_i8_sub_zp(in_row, row_tcm, in_row_stride, args.zp_in);
-				}
-			}
-
-			for (uint32_t ox = 0; ox < args.out_w; ox++) {
-				int32_t ix0 = (int32_t)umul_u32(ox, args.stride_w) - (int32_t)args.pad_left;
-				if (args.kh == 3U && args.kw == 3U && r_rows[0] && r_rows[1] && r_rows[2] &&
-				    ix0 >= 0 && (uint32_t)(ix0 + 3) <= args.in_w) {
-					uint32_t xoff = umul_u32((uint32_t)ix0, in_c);
-					const int16_t *r0 = r_rows[0] + xoff;
-					const int16_t *r1 = r_rows[1] + xoff;
-					const int16_t *r2 = r_rows[2] + xoff;
-					const int16_t *f0 = F_tcm;
-					const int16_t *f1 = F_tcm + kw_ic;
-					const int16_t *f2 = f1 + kw_ic;
-					uint32_t c2 = in_c + in_c;
-
-					for (uint32_t oc = 0; oc < in_c; oc++) {
-						int32_t acc = bias_tcm[oc];
-						acc += hw_mul16s(r0[oc], f0[oc]);
-						acc += hw_mul16s(r0[oc + in_c], f0[oc + in_c]);
-						acc += hw_mul16s(r0[oc + c2], f0[oc + c2]);
-						acc += hw_mul16s(r1[oc], f1[oc]);
-						acc += hw_mul16s(r1[oc + in_c], f1[oc + in_c]);
-						acc += hw_mul16s(r1[oc + c2], f1[oc + c2]);
-						acc += hw_mul16s(r2[oc], f2[oc]);
-						acc += hw_mul16s(r2[oc + in_c], f2[oc + in_c]);
-						acc += hw_mul16s(r2[oc + c2], f2[oc + c2]);
-						C_tcm[oc] = acc;
-					}
-				} else {
-					for (uint32_t oc = 0; oc < in_c; oc++)
-						C_tcm[oc] = bias_tcm[oc];
-
-					for (uint32_t ky = 0; ky < args.kh; ky++) {
-						const int16_t *row_tcm = r_rows[ky];
-						if (!row_tcm)
-							continue;
-						const int16_t *f_ky = F_tcm + umul_u32(ky, kw_ic);
-						for (uint32_t kx = 0; kx < args.kw; kx++) {
-							int32_t ix = ix0 + (int32_t)kx;
-							if (ix < 0 || (uint32_t)ix >= args.in_w)
-								continue;
-							const int16_t *rp = row_tcm + umul_u32((uint32_t)ix, in_c);
-							const int16_t *fp = f_ky + umul_u32(kx, in_c);
-							uint32_t oc = 0;
-							for (; oc + 4U <= in_c; oc += 4U) {
-								C_tcm[oc + 0U] += hw_mul16s(rp[oc + 0U], fp[oc + 0U]);
-								C_tcm[oc + 1U] += hw_mul16s(rp[oc + 1U], fp[oc + 1U]);
-								C_tcm[oc + 2U] += hw_mul16s(rp[oc + 2U], fp[oc + 2U]);
-								C_tcm[oc + 3U] += hw_mul16s(rp[oc + 3U], fp[oc + 3U]);
-							}
-							for (; oc < in_c; oc++)
-								C_tcm[oc] += hw_mul16s(rp[oc], fp[oc]);
-						}
-					}
-				}
-
-				int8_t *dp = dst + umul_u32(oy, out_row_stride) + umul_u32(ox, in_c);
-				if (per_ch)
-					requant_row_i32_to_i8_per_ch(C_tcm, dp, in_c, qparam_tcm,
-								     args.zp_out, args.mult, args.shift);
-				else
-					requant_row_i32_to_i8(C_tcm, dp, in_c, args.mult,
-							      args.shift, args.zp_out, relu);
-			}
-		}
+		run_conv2d_dw_tcm(&uargs, inp, flt, dst, bias, qparams,
+				  flt_elems, in_row_stride, out_row_stride, relu, per_ch);
 	} else {
 		for (uint32_t oy = 0; oy < args.out_h; oy++) {
 			int32_t iy0 = (int32_t)umul_u32(oy, args.stride_h) - (int32_t)args.pad_top;
