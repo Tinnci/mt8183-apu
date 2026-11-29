@@ -382,6 +382,8 @@ class KukuiHttpRouter:
                 payload["corr_id"] = corr_id
             elif payload.get("corr_id") and not corr_id:
                 corr_id = str(payload["corr_id"]).strip()[:32]
+            if str(payload.get("phase") or "") == "playback_started" and hasattr(agent, "_stop_feedback_and_cues"):
+                asyncio.create_task(agent._stop_feedback_and_cues())
             req_cue = str(payload.get("request_cue") or "").strip()
             ev = agent._set_voice_event(payload)
             if req_cue:

@@ -54,8 +54,9 @@ def compute_adaptive_scale(
     *,
     is_night: bool = False,
 ) -> float:
-    """Adapt earcon volume to physical proximity, light level, and ambient noise."""
-    vol = max(0.0, min(1.0, float(base_vol)))
+    """Adapt earcon volume to physical proximity, light level, and ambient noise while capping speaker excursion."""
+    max_vol = max(0.2, min(1.0, float(os.environ.get("KUKUI_SPEAKER_MAX_VOLUME", "0.85"))))
+    vol = max(0.0, min(max_vol, float(base_vol)))
     room = room_ctx or {}
     vad = vad_ctx or {}
     zone = str(room.get("proximity_zone") or "empty")
@@ -66,7 +67,7 @@ def compute_adaptive_scale(
     amb_rms = vad.get("ambient_rms")
     if isinstance(amb_rms, (int, float)) and amb_rms > 250.0:
         vol *= 1.10
-    return round(max(0.05, min(1.0, vol)), 3)
+    return round(max(0.05, min(max_vol, vol)), 3)
 
 
 def read_json_snapshot(path: str | Path, max_age_s: float = 15.0) -> dict[str, Any]:
@@ -230,6 +231,26 @@ class EarconEngine:
             "tts_killed": tts_killed,
             "elapsed_ms": elapsed_ms,
         }
+
+    async def stop_cues_only(self) -> int:
+        """Stop active earcons/filler streams without disturbing active kukui-tts playback."""
+        killed = await _kill_pipewire_streams(("kukui-cue-", "kukui-fallback"))
+        proc = self.active_cue_proc
+        self.active_cue_proc = None
+        self.active_cue_name = None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+                killed += 1
+        try:
+            pid = int(CUE_PID_FILE.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+        except (OSError, ValueError):
+            pass
+        with contextlib.suppress(OSError):
+            CUE_PID_FILE.unlink(missing_ok=True)
+        return killed
 
     async def play_cue(
         self,

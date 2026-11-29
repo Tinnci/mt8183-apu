@@ -20,6 +20,33 @@ EXPECTED_CONTAINERS = (
     "mosquitto",
 )
 EXPECTED_PORTS = (8123, 1883, 10400, 10401)
+
+
+def _is_native_mww_active() -> bool:
+    """Return True when vp6-vad-proxy runs local native_mww and :10400 is retired."""
+    override = os.environ.get("KUKUI_EXPECT_WAKEWORD", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return False
+    if override in ("0", "false", "no"):
+        return True
+    state_path = Path(os.environ.get("VP6_VAD_STATE", "/run/user/10000/vp6-vad.json"))
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return str(data.get("mode") or "").strip().lower() == "native_mww"
+    except Exception:
+        return False
+
+
+def _expected_containers() -> tuple[str, ...]:
+    if _is_native_mww_active():
+        return tuple(c for c in EXPECTED_CONTAINERS if c != "wakeword")
+    return EXPECTED_CONTAINERS
+
+
+def _expected_ports() -> tuple[int, ...]:
+    if _is_native_mww_active():
+        return tuple(p for p in EXPECTED_PORTS if p != 10400)
+    return EXPECTED_PORTS
 EXPECTED_USER_UNITS = (
     "vp6-proximity.service",
     "vp6-vad-proxy.service",
@@ -90,10 +117,11 @@ def collect_health() -> tuple[bool, list[dict[str, object]]]:
     add("user_services_active", units_ok, unit_states)
 
     # 4. Docker containers running + RestartPolicy == always
+    expected_containers = _expected_containers()
     rc, out, err = _run([
         "docker", "inspect",
         "--format", "{{.Name}}={{.State.Running}}:{{.HostConfig.RestartPolicy.Name}}",
-        *EXPECTED_CONTAINERS,
+        *expected_containers,
     ])
     docker_info: dict[str, str] = {}
     docker_ok = rc == 0
@@ -103,7 +131,7 @@ def collect_health() -> tuple[bool, list[dict[str, object]]]:
             docker_info[k.lstrip("/")] = v
             if v != "true:always":
                 docker_ok = False
-    for c in EXPECTED_CONTAINERS:
+    for c in expected_containers:
         if c not in docker_info:
             docker_ok = False
             docker_info[c] = "missing"
@@ -134,7 +162,7 @@ def collect_health() -> tuple[bool, list[dict[str, object]]]:
 
     # 6. Listening TCP ports
     listening = _listening_tcp_ports()
-    port_map = {p: (p in listening) for p in EXPECTED_PORTS}
+    port_map = {p: (p in listening) for p in _expected_ports()}
     add("tcp_ports_listening", all(port_map.values()), port_map)
 
     # 7. Charge limit & /boot read-only mount

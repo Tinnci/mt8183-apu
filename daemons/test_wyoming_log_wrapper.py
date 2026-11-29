@@ -57,6 +57,7 @@ if "wyoming" not in sys.modules:
 from wyoming.audio import AudioChunk  # noqa: E402
 from wyoming_log_wrapper import (  # noqa: E402
     _AgentKeepAliveClient,
+    _CaptureAudioMonitor,
     _InprocHookDispatcher,
     _InprocSndClient,
     _SatelliteAudioEnv,
@@ -73,16 +74,62 @@ def test_pcm_level_and_audio_env() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         env_file = Path(tmp) / "satellite.env"
         env_file.write_text(
-            "KUKUI_SND_SINK=kukui_voice_sink\nKUKUI_TTS_VOLUME_DAY=0.85\n"
+            "KUKUI_SND_SINK=kukui_voice_sink\nKUKUI_TTS_VOLUME_DAY=1.0\n"
             "KUKUI_TTS_VOLUME_NIGHT=0.4\nKUKUI_TTS_DAY_START_HOUR=7\nKUKUI_TTS_NIGHT_START_HOUR=22\n",
             encoding="utf-8",
         )
         cfg = _SatelliteAudioEnv(env_file)
+        # 1.0 day volume is capped at KUKUI_TTS_MAX_VOLUME (0.85) for speaker AEC linearity
         assert cfg.playback_params(now_hour=12)["effective_volume"] == 0.85
         assert cfg.playback_params(now_hour=23)["effective_volume"] == 0.4
         env_file.write_text("KUKUI_AUDIO_MUTED=1\nKUKUI_TTS_VOLUME_DAY=0.85\n", encoding="utf-8")
         os.utime(env_file, (env_file.stat().st_atime, env_file.stat().st_mtime + 2))
         assert cfg.playback_params(now_hour=12)["effective_volume"] == 0.0
+
+
+def test_capture_monitor_preroll_rms_and_nospeech() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        mon = _CaptureAudioMonitor(
+            logger=logging.getLogger("test-cap"),
+            runtime_dir=tdir,
+            preroll_ms=100,
+            no_speech_timeout_s=0.05,
+            no_speech_rms=0.05,
+        )
+        # Idle audio stays in pre-roll buffer with zero tmpfs writes
+        c1 = AudioChunk(audio=b"\x00" * 1600)
+        c2 = AudioChunk(audio=b"\x01" * 1600)
+        c3 = AudioChunk(audio=b"\x02" * 1600)
+        mon.push_idle_chunk(c1, c1.audio)
+        mon.push_idle_chunk(c2, c2.audio)
+        mon.push_idle_chunk(c3, c3.audio)
+        assert not (tdir / "kukui-capture-level").exists()
+
+        # Transition to streaming flushes bounded pre-roll (<= 3200 B for 100ms @ 16k/s16)
+        flushed = mon.start_stream()
+        assert len(flushed) == 2
+        assert flushed == [c2, c3]
+
+        # Quiet streaming writes RMS snapshot and trips no-speech guard after 50ms
+        quiet = b"\x00" * 640
+        assert mon.process_streaming_chunk(quiet) is False
+        assert (tdir / "kukui-capture-level").is_file()
+        import time as _t
+        _t.sleep(0.06)
+        assert mon.process_streaming_chunk(quiet) is True
+
+        # Loud speech suppresses no-speech guard
+        flushed2 = mon.start_stream()
+        assert flushed2 == []
+        loud = b"".join(struct.pack("<h", 8000) for _ in range(320))
+        assert mon.process_streaming_chunk(loud) is False
+        _t.sleep(0.06)
+        assert mon.process_streaming_chunk(loud) is False
+
+        # Stopping stream unlinks tmpfs RMS file
+        mon.stop_stream()
+        assert not (tdir / "kukui-capture-level").exists()
 
 
 def test_uds_client_and_inproc_snd_playback_and_abort() -> None:
@@ -198,6 +245,7 @@ def test_disconnect_grace_timer() -> None:
 
 def main() -> None:
     test_pcm_level_and_audio_env()
+    test_capture_monitor_preroll_rms_and_nospeech()
     test_uds_client_and_inproc_snd_playback_and_abort()
     test_disconnect_grace_timer()
     print("ALL WYOMING LOG WRAPPER TESTS PASSED!")

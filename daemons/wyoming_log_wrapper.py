@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import asyncio
 import atexit
+from collections import deque
 import contextlib
 import datetime as dt
 import json
@@ -117,6 +118,9 @@ class _SatelliteAudioEnv:
                 is_day = hour >= day_start or hour < night_start
             target = vol_day if is_day else vol_night
         effective_volume = 0.0 if muted else target
+        max_vol = max(0.2, min(1.0, float(self.get("KUKUI_TTS_MAX_VOLUME", "0.85"))))
+        if not muted:
+            effective_volume = min(effective_volume, max_vol)
         return {
             "sink": sink,
             "device": device,
@@ -125,6 +129,104 @@ class _SatelliteAudioEnv:
             "effective_volume": effective_volume,
             "set_volume": self.get("KUKUI_TTS_SET_VOLUME", "1") == "1",
         }
+
+
+class _CaptureAudioMonitor:
+    """In-process capture RMS publisher (active only while streaming), pre-roll buffer, and no-speech guard."""
+
+    def __init__(
+        self,
+        *,
+        logger: logging.Logger,
+        runtime_dir: Path | None = None,
+        preroll_ms: float | None = None,
+        no_speech_timeout_s: float | None = None,
+        no_speech_rms: float | None = None,
+    ) -> None:
+        self.logger = logger
+        uid = os.getuid() if hasattr(os, "getuid") else 10000
+        self._runtime_dir = runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}"))
+        self._level_path = self._runtime_dir / "kukui-capture-level"
+        self._level_tmp = self._level_path.with_suffix(f".{os.getpid()}.tmp")
+        self.preroll_ms = float(
+            os.environ.get("KUKUI_PREROLL_MS", "250") if preroll_ms is None else preroll_ms
+        )
+        self.no_speech_timeout_s = float(
+            os.environ.get("KUKUI_NO_SPEECH_TIMEOUT_S", "3.5")
+            if no_speech_timeout_s is None
+            else no_speech_timeout_s
+        )
+        self.no_speech_rms = float(
+            os.environ.get("KUKUI_NO_SPEECH_RMS_THRESHOLD", "0.012")
+            if no_speech_rms is None
+            else no_speech_rms
+        )
+        self._preroll_bytes_cap = max(0, int(16000 * 2 * max(0.0, self.preroll_ms) / 1000.0))
+        self._preroll_chunks: deque[tuple[Any, bytes]] = deque()
+        self._preroll_bytes = 0
+        self._stream_started_at = 0.0
+        self._speech_seen = False
+        self._last_level_us = 0
+        self._streaming = False
+
+    def push_idle_chunk(self, event: Any, audio_bytes: bytes) -> None:
+        if self._preroll_bytes_cap <= 0 or not audio_bytes:
+            return
+        self._preroll_chunks.append((event, audio_bytes))
+        self._preroll_bytes += len(audio_bytes)
+        while self._preroll_bytes > self._preroll_bytes_cap and len(self._preroll_chunks) > 1:
+            _, dropped = self._preroll_chunks.popleft()
+            self._preroll_bytes -= len(dropped)
+
+    def start_stream(self) -> list[Any]:
+        self._streaming = True
+        self._stream_started_at = time.monotonic()
+        self._speech_seen = False
+        self._last_level_us = 0
+        chunks = [ev for ev, _ in self._preroll_chunks]
+        self._preroll_chunks.clear()
+        self._preroll_bytes = 0
+        return chunks
+
+    def stop_stream(self) -> None:
+        was_streaming = self._streaming
+        self._streaming = False
+        self._speech_seen = False
+        if was_streaming or self._level_path.exists():
+            with contextlib.suppress(OSError):
+                self._level_tmp.unlink(missing_ok=True)
+                self._level_path.unlink(missing_ok=True)
+
+    def process_streaming_chunk(self, audio_bytes: bytes, *, sample_width: int = 2) -> bool:
+        """Update capture RMS while streaming; return True if no-speech guard elapsed cleanly."""
+        if not self._streaming:
+            self.start_stream()
+        rms = pcm_level(audio_bytes, sample_width)
+        if rms >= self.no_speech_rms:
+            self._speech_seen = True
+
+        now_us = time.monotonic_ns() // 1000
+        if now_us - self._last_level_us >= 80000:
+            self._last_level_us = now_us
+            with contextlib.suppress(OSError):
+                self._level_tmp.write_text(f"{now_us} {rms:.8f}\n", encoding="ascii")
+                self._level_tmp.replace(self._level_path)
+
+        if (
+            self.no_speech_timeout_s > 0
+            and not self._speech_seen
+            and (time.monotonic() - self._stream_started_at) >= self.no_speech_timeout_s
+        ):
+            self.logger.info(
+                "local VAD no-speech guard triggered after %.2fs",
+                self.no_speech_timeout_s,
+                extra={
+                    "event": "voice_no_speech_abort",
+                    "fields": {"timeout_s": self.no_speech_timeout_s, "threshold": self.no_speech_rms},
+                },
+            )
+            return True
+        return False
 
 
 def build_voice_event_payload(kind: str, text: str = "") -> dict[str, object]:
@@ -835,6 +937,14 @@ def _install_inproc_hooks(logger: logging.Logger) -> tuple[bool, bool]:
 
     orig_runner = _misc.run_event_command
     dispatcher = _InprocHookDispatcher(logger, orig_runner)
+    capture_mon = _CaptureAudioMonitor(logger=logger)
+
+    async def _post_wake_barge_in(corr_id: str) -> None:
+        await dispatcher._get_client().post_json(
+            "/api/v1/voice/barge-in",
+            {"reason": "wake_word_barge_in"},
+            corr_id=corr_id,
+        )
 
     if inproc_hooks:
         _misc.run_event_command = dispatcher.dispatch  # type: ignore[assignment]
@@ -843,6 +953,10 @@ def _install_inproc_hooks(logger: logging.Logger) -> tuple[bool, bool]:
         # Cancel the disconnect grace timer immediately whenever HA reconnects or sends events.
         orig_trigger_connected = _sat.SatelliteBase.trigger_server_connected
         orig_event_from_server = _sat.SatelliteBase.event_from_server
+        orig_wake_from_server = _sat.WakeStreamingSatellite.event_from_server
+        orig_wake_from_mic = _sat.WakeStreamingSatellite.event_from_mic
+        orig_wake_from_wake = _sat.WakeStreamingSatellite.event_from_wake
+        orig_wake_disconnected = _sat.WakeStreamingSatellite.trigger_server_disonnected
 
         async def _wrapped_connected(self_sat: Any) -> None:
             dispatcher.on_server_connected()
@@ -852,8 +966,69 @@ def _install_inproc_hooks(logger: logging.Logger) -> tuple[bool, bool]:
             dispatcher.on_server_connected()
             await orig_event_from_server(self_sat, event)
 
+        async def _wrapped_wake_from_server(self_sat: Any, event: Any) -> None:
+            dispatcher.on_server_connected()
+            await orig_wake_from_server(self_sat, event)
+            if not getattr(self_sat, "is_streaming", False):
+                capture_mon.stop_stream()
+
+        async def _wrapped_wake_disconnected(self_sat: Any) -> None:
+            capture_mon.stop_stream()
+            await orig_wake_disconnected(self_sat)
+
+        async def _wrapped_wake_from_wake(self_sat: Any, event: Any) -> None:
+            from wyoming.wake import Detection
+
+            was_streaming = bool(getattr(self_sat, "is_streaming", False))
+            if Detection.is_type(event.type) and _InprocSndClient._active_clients:
+                aborted = _InprocSndClient.abort_all_active()
+                if aborted > 0:
+                    logger.info(
+                        "wake word aborted active TTS playback (%d stream)",
+                        aborted,
+                        extra={"event": "wake_barge_in_abort", "fields": {"aborted": aborted}},
+                    )
+                    task = asyncio.create_task(_post_wake_barge_in(dispatcher._get_corr_id()))
+                    dispatcher._bg_tasks.add(task)
+                    task.add_done_callback(dispatcher._bg_tasks.discard)
+
+            await orig_wake_from_wake(self_sat, event)
+            if not was_streaming and getattr(self_sat, "is_streaming", False):
+                preroll = capture_mon.start_stream()
+                for chunk_ev in preroll:
+                    await self_sat.event_to_server(chunk_ev)
+
+        async def _wrapped_wake_from_mic(
+            self_sat: Any,
+            event: Any,
+            audio_bytes: Optional[bytes] = None,
+        ) -> None:
+            from wyoming.audio import AudioChunk, AudioStop
+
+            if AudioChunk.is_type(event.type):
+                raw = audio_bytes
+                if raw is None:
+                    raw = AudioChunk.from_event(event).audio
+                if not getattr(self_sat, "is_streaming", False):
+                    capture_mon.push_idle_chunk(event, raw)
+                elif not getattr(self_sat, "microphone_muted", False) and not getattr(self_sat, "_is_paused", False):
+                    if capture_mon.process_streaming_chunk(raw):
+                        self_sat.is_streaming = False
+                        capture_mon.stop_stream()
+                        await self_sat.event_to_server(AudioStop().event())
+                        await self_sat.trigger_streaming_stop()
+                        if not getattr(self_sat, "_is_paused", False):
+                            await self_sat._send_wake_detect()
+                        return
+
+            await orig_wake_from_mic(self_sat, event, audio_bytes)
+
         _sat.SatelliteBase.trigger_server_connected = _wrapped_connected  # type: ignore[method-assign]
         _sat.SatelliteBase.event_from_server = _wrapped_event_from_server  # type: ignore[method-assign]
+        _sat.WakeStreamingSatellite.event_from_server = _wrapped_wake_from_server  # type: ignore[method-assign]
+        _sat.WakeStreamingSatellite.trigger_server_disonnected = _wrapped_wake_disconnected  # type: ignore[method-assign]
+        _sat.WakeStreamingSatellite.event_from_wake = _wrapped_wake_from_wake  # type: ignore[method-assign]
+        _sat.WakeStreamingSatellite.event_from_mic = _wrapped_wake_from_mic  # type: ignore[method-assign]
 
     installed_snd = False
     if inproc_snd:
