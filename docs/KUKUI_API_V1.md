@@ -40,9 +40,9 @@ Every JSON response includes `"ok": bool` and `"api_version": 1`. Errors follow:
 - Max POST JSON body size: `16384` bytes (`413 payload_too_large` above limit).
 - Machine-readable discovery: `GET /api/v1/schema` on both `:10710` and `:10301`.
 
-## Live ASR Transcript Contract (`voice/event` & `status.json`)
+## Live ASR Transcript & Assistant Response Contract (`voice/event` & `status.json`)
 
-Callers (`doubao-asr` on interim/final results, `wyoming-satellite/voice-event.py` on final transcript) `POST /api/v1/voice/event`:
+Callers (`doubao-asr` on interim/final results, `wyoming-satellite/voice-event.py` on final transcript/synthesize/tts-played, `snd-command-wrapper.sh` on playback start/finish) `POST /api/v1/voice/event`:
 
 ```json
 {
@@ -57,10 +57,12 @@ Callers (`doubao-asr` on interim/final results, `wyoming-satellite/voice-event.p
 }
 ```
 
+When Wyoming receives the TTS answer (`synthesize`), `voice-event.py synthesize` posts `phase: "speaking"` with `"response"` (up to 240 chars); `kukui-display-agent` carries both `transcript` (user query) and `response` (assistant reply) across `speaking -> playback_finished` with a 3000 ms terminal hold and timer-driven cleanup at `expires_ms`.
+
 Projected into tmpfs `/run/user/<uid>/kukui-display/status.json` under `voice_activity`:
 - `phase`: `idle | listening | stt | thinking | speaking | paused | resume | error | no_input | playback_finished`
-- `source`, `summary`, `detail`, `transcript`, `is_final` (`bool`), `corr_id`, `expires_ms`, `motion`
+- `source`, `summary`, `detail`, `transcript`, `response`, `is_final` (`bool`), `corr_id`, `expires_ms`, `motion`
 
 ### Privacy & Ordering Invariants
-- Live and final `transcript` strings live **only in RAM/tmpfs** (`voice_activity` for the active turn) and **must never** be written to `voice_events` history ring buffers, `journald`, or container logs.
-- Python/container callers should emit `emitted_ns = str(time.monotonic_ns())` (kernel monotonic nanoseconds); `_set_voice_event` guards against comparing cross-domain epoch nanoseconds (`date +%s%N`) against monotonic nanoseconds.
+- Live/final `transcript` and assistant `response` strings live **only in RAM/tmpfs** (`voice_activity` for the active turn) and **must never** be written to `voice_events` history ring buffers, `journald`, or container logs.
+- All local callers (`voice-event.py`, `snd-command-wrapper.sh`, Python/container publishers) emit monotonic nanoseconds (`time.monotonic_ns()`). `_set_voice_event` enforces `emitted_ns` monotonic ordering strictly within the same `(source, clock_scale)` so cross-source transitions (`doubao_asr` / `satellite` / `snd-command`) are never dropped.
