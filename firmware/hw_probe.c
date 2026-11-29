@@ -8,6 +8,11 @@ extern int apu_probe_exec(void (*fn)(void));
 extern volatile uint32_t apu_probe_cause;
 extern volatile uint32_t apu_probe_epc;
 
+#ifdef PROBE_FLIX
+void flix_probe_run(void);
+void flix_probe_post_mpu(void);
+#endif
+
 static volatile uint32_t g_probe_val;
 static volatile uint32_t g_probe_val2;
 static volatile uint32_t g_probe_addr;
@@ -198,6 +203,10 @@ void hw_probe_run(void)
 		}
 	}
 
+#ifdef PROBE_FLIX
+	flix_probe_run();
+#endif
+
 	if (apu_mpu_init(SRAM_BASE) == 0)
 		trace_hex32("MPU: L1 I-Cache ON MPUENB=", apu_read_mpuenb());
 	else
@@ -205,4 +214,8 @@ void hw_probe_run(void)
 
 	(void)bench_reads_256(APU_TCM_BASE);
 	trace_dec("TCM: 256 KiB @ 0x7ff00000, I-Cache+TCM 256rd_cyc=", bench_reads_256(APU_TCM_BASE));
+
+#ifdef PROBE_FLIX
+	flix_probe_post_mpu();
+#endif
 }

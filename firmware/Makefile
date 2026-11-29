@@ -28,11 +28,14 @@ build/core1.ld: linker.ld.in | build
 	    -e 's/@SRAM_BASE@/0x68000000/g' \
 	    -e 's/@SRAM_SIZE@/0x00200000/g' $< > $@
 
-build/apu0.elf: $(SRCS) build/core0.ld apu_config.h apu_cmd.h hw_probe.h mpu.h trace.h virtio_rpmsg.h ops.h | build
+build/apu0.elf: $(SRCS) build/core0.ld apu_config.h apu_cmd.h idma.h hw_probe.h mpu.h trace.h virtio_rpmsg.h ops.h | build
 	$(CC) $(CFLAGS_BASE) $(EXTRA_CFLAGS) -DCORE_ID=0 -T build/core0.ld $(SRCS) $(LDFLAGS) -o $@
 
-build/apu1.elf: $(SRCS) build/core1.ld apu_config.h apu_cmd.h hw_probe.h mpu.h trace.h virtio_rpmsg.h ops.h | build
+build/apu1.elf: $(SRCS) build/core1.ld apu_config.h apu_cmd.h idma.h hw_probe.h mpu.h trace.h virtio_rpmsg.h ops.h | build
 	$(CC) $(CFLAGS_BASE) $(EXTRA_CFLAGS) -DCORE_ID=1 -T build/core1.ld $(SRCS) $(LDFLAGS) -o $@
+
+build/apu1_probe.elf: $(SRCS) flix_probe.c build/core1.ld apu_config.h apu_cmd.h idma.h hw_probe.h mpu.h trace.h virtio_rpmsg.h ops.h | build
+	$(CC) $(CFLAGS_BASE) $(EXTRA_CFLAGS) -DCORE_ID=1 -DPROBE_FLIX -T build/core1.ld $(SRCS) flix_probe.c $(LDFLAGS) -o $@
 
 verify: all
 	$(READELF) -h -l build/apu0.elf

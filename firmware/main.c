@@ -11,6 +11,12 @@ static inline uint32_t read_ccount_main(void)
 	return c;
 }
 
+static void apu_enable_cp1(void)
+{
+	register uint32_t a2 __asm__("a2") = 2U;
+	__asm__ __volatile__(".byte 0x20, 0xe0, 0x13\n\trsync" : "+a"(a2) : : "memory");
+}
+
 void apu_main(void)
 {
 	trace_init();
@@ -19,6 +25,7 @@ void apu_main(void)
 	trace_hex32("SRAM Base: ", SRAM_BASE);
 	trace_hex32("CCOUNT at boot: ", read_ccount_main());
 	hw_probe_run();
+	apu_enable_cp1();
 
 	rpmsg_transport_init();
 	rpmsg_announce_service(APU_RPMSG_NAME, APU_EPT_ADDR);

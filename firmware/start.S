@@ -337,6 +337,183 @@ apu_probe_exec:
 	addi	a1, a1, 32
 	ret
 
+#ifdef PROBE_FLIX
+/*
+ * int apu_probe_exec_safe(void *stub_addr)
+ * Clobber-proof probe trampoline for raw instruction byte sweeps:
+ * sets a0 = .Lpsafe_ill_sentinel and a1, a2, a4..a15 = scratch TCM (0x7ff3f800),
+ * then jumps to stub_addr. Always returns via caught exception (_exc_dump ->
+ * .Lpsafe_catch) restoring the real C stack pointer from apu_probe_saved_sp.
+ */
+	.align 4
+	.global apu_probe_exec_safe
+apu_probe_exec_safe:
+	addi	a1, a1, -32
+	s32i	a0, a1, 0
+	s32i	a12, a1, 4
+	s32i	a13, a1, 8
+	s32i	a14, a1, 12
+	s32i	a15, a1, 16
+
+	movi	a4, apu_probe_saved_sp
+	s32i	a1, a4, 0
+	movi	a4, .Lpsafe_catch
+	movi	a5, apu_probe_resume_pc
+	s32i	a4, a5, 0
+	movi	a4, 0
+	movi	a5, apu_probe_caught
+	s32i	a4, a5, 0
+	movi	a4, 1
+	movi	a5, apu_probe_active
+	s32i	a4, a5, 0
+	memw
+	rsync
+
+	mov	a15, a2
+	movi	a2, 0x7ff3f800
+	mov	a0, a2
+	mov	a1, a2
+	mov	a3, a2
+	mov	a4, a2
+	mov	a5, a2
+	mov	a6, a2
+	mov	a7, a2
+	mov	a8, a2
+	mov	a9, a2
+	mov	a10, a2
+	mov	a11, a2
+	mov	a12, a2
+	mov	a13, a2
+	mov	a14, a2
+	jx	a15
+	memw
+
+	movi	a5, apu_probe_active
+	movi	a6, 0
+	s32i	a6, a5, 0
+	memw
+	movi	a2, 0
+	j	.Lpsafe_done
+
+	.align 4
+.Lpsafe_ill_sentinel:
+	.byte	0x00, 0x00, 0x00, 0x00
+
+.Lpsafe_catch:
+	movi	a2, -1
+
+.Lpsafe_done:
+	l32i	a0, a1, 0
+	l32i	a12, a1, 4
+	l32i	a13, a1, 8
+	l32i	a14, a1, 12
+	l32i	a15, a1, 16
+	addi	a1, a1, 32
+	ret
+
+	.bss
+	.align 4
+apu_probe_regs_ptr:	.word 0
+
+	.text
+/*
+ * int apu_probe_exec_regs(void *stub_addr, uint32_t *regs_inout)
+ * Loads regs_inout[0..14] into a0..a14, puts stub_addr in a15, and executes jx a15.
+ * Stub is expected to end with `j apu_probe_regs_ret` (which stores a0..a15 back
+ * to regs_inout[0..15] and returns 0) or trap to _exc_dump (returning -1).
+ */
+	.align 4
+	.global apu_probe_exec_regs
+	.global apu_probe_regs_ret
+apu_probe_exec_regs:
+	addi	a1, a1, -32
+	s32i	a0, a1, 0
+	s32i	a12, a1, 4
+	s32i	a13, a1, 8
+	s32i	a14, a1, 12
+	s32i	a15, a1, 16
+
+	movi	a4, apu_probe_saved_sp
+	s32i	a1, a4, 0
+	movi	a4, apu_probe_regs_ptr
+	s32i	a3, a4, 0
+	movi	a4, .Lpregs_catch
+	movi	a5, apu_probe_resume_pc
+	s32i	a4, a5, 0
+	movi	a4, 0
+	movi	a5, apu_probe_caught
+	s32i	a4, a5, 0
+	movi	a4, 1
+	movi	a5, apu_probe_active
+	s32i	a4, a5, 0
+	memw
+	rsync
+
+	mov	a15, a2
+	mov	a14, a3
+	l32i	a0, a14, 0
+	l32i	a1, a14, 4
+	l32i	a2, a14, 8
+	l32i	a3, a14, 12
+	l32i	a4, a14, 16
+	l32i	a5, a14, 20
+	l32i	a6, a14, 24
+	l32i	a7, a14, 28
+	l32i	a8, a14, 32
+	l32i	a9, a14, 36
+	l32i	a10, a14, 40
+	l32i	a11, a14, 44
+	l32i	a12, a14, 48
+	l32i	a13, a14, 52
+	l32i	a14, a14, 56
+	jx	a15
+
+	.align 4
+apu_probe_regs_ret:
+	.byte	0xf0, 0xd2, 0x13	/* wsr a15, excsave2 (0xd2) */
+	movi	a15, apu_probe_regs_ptr
+	l32i	a15, a15, 0
+	s32i	a0, a15, 0
+	s32i	a1, a15, 4
+	s32i	a2, a15, 8
+	s32i	a3, a15, 12
+	s32i	a4, a15, 16
+	s32i	a5, a15, 20
+	s32i	a6, a15, 24
+	s32i	a7, a15, 28
+	s32i	a8, a15, 32
+	s32i	a9, a15, 36
+	s32i	a10, a15, 40
+	s32i	a11, a15, 44
+	s32i	a12, a15, 48
+	s32i	a13, a15, 52
+	s32i	a14, a15, 56
+	mov	a14, a15
+	.byte	0xf0, 0xd2, 0x03	/* rsr a15, excsave2 (0xd2) */
+	s32i	a15, a14, 60
+
+	movi	a4, apu_probe_active
+	movi	a5, 0
+	s32i	a5, a4, 0
+	memw
+	movi	a4, apu_probe_saved_sp
+	l32i	a1, a4, 0
+	movi	a2, 0
+	j	.Lpregs_done
+
+.Lpregs_catch:
+	movi	a2, -1
+
+.Lpregs_done:
+	l32i	a0, a1, 0
+	l32i	a12, a1, 4
+	l32i	a13, a1, 8
+	l32i	a14, a1, 12
+	l32i	a15, a1, 16
+	addi	a1, a1, 32
+	ret
+#endif
+
 	.text
 	.align 4
 	.global apu_call_on_stack
