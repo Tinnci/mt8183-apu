@@ -42,6 +42,7 @@ from mtk_apu import (
     ApuGemmI8Args,
     ApuGraphStep,
 )
+from kukui_api_client import KukuiApiClient
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
 
@@ -728,6 +729,11 @@ class DisplayStandbyBridge:
     def __init__(self, enabled: bool, agent_url: str = "") -> None:
         self.enabled = enabled
         self.agent_url = agent_url.rstrip("/")
+        self._api_client = (
+            KukuiApiClient(self.agent_url, client_name="vp6-proximity", timeout_s=0.6)
+            if self.agent_url
+            else None
+        )
         self.woke_by_proximity = False
         self._iface = None
         self._cached_active: Optional[bool] = None
@@ -743,28 +749,22 @@ class DisplayStandbyBridge:
         reason: str,
         vp6_meta: Optional[dict[str, object]] = None,
     ) -> Optional[dict[str, object]]:
-        if not self.agent_url:
+        if self._api_client is None:
             return None
-        payload = json.dumps(
-            {
-                "source": "VP6_INFERENCE",
-                "state": state,
-                "confidence": round(float(confidence), 4),
-                "tta_passes": int(tta_passes),
-                "reason": reason,
-                "vp6_meta": vp6_meta or {},
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.agent_url}/display/state",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            _status, _headers, parsed = self._api_client.post_json(
+                "/display/state",
+                {
+                    "source": "VP6_INFERENCE",
+                    "state": state,
+                    "confidence": round(float(confidence), 4),
+                    "tta_passes": int(tta_passes),
+                    "reason": reason,
+                    "vp6_meta": vp6_meta or {},
+                },
+            )
+            return parsed
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return None
 
     def report_far_presence(

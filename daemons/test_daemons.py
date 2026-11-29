@@ -585,55 +585,122 @@ def test_ae_and_earcon_logic() -> None:
 
 
 def test_voice_control_api() -> None:
-    print("=== Testing Voice Context & Action Control Layer API ===")
+    print("=== Testing Standardized kukui.api/1 Voice, Display & ASR Contracts ===")
+    from kukui_api_client import (
+        DEFAULT_DOUBAO_METRICS_URL,
+        KukuiApiClient,
+        normalize_v1_path,
+        resolve_kukui_base_url,
+    )
+
+    assert normalize_v1_path("health") == "/api/v1/health"
+    assert normalize_v1_path("/voice/context") == "/api/v1/voice/context"
+    assert normalize_v1_path("/api/v1/schema") == "/api/v1/schema"
+    assert resolve_kukui_base_url("http://127.0.0.1:10710/") == "http://127.0.0.1:10710"
+
     base = "http://127.0.0.1:10710"
+    client = KukuiApiClient(base, client_name="test-daemons", timeout_s=1.5)
     try:
-        with urllib.request.urlopen(f"{base}/health", timeout=1.0) as r:
-            assert r.status == 200
-    except (OSError, urllib.error.URLError):
-        print("  [SKIP] kukui-display-agent not running on 127.0.0.1:10710")
-        return
+        try:
+            st, hdrs, h = client.get_json("/health")
+            assert st == 200 and h["ok"] is True and h.get("api_version") == 1
+            assert hdrs.get("x-kukui-api-version") == "1"
+        except (OSError, urllib.error.URLError):
+            print("  [SKIP] kukui-display-agent not running on 127.0.0.1:10710")
+            return
 
-    with urllib.request.urlopen(f"{base}/voice/context", timeout=1.5) as r:
-        assert r.status == 200
-        ctx = json.loads(r.read().decode())
-    for k in ("voice", "room", "audio", "display", "cues"):
-        assert k in ctx, f"Missing {k} in /voice/context"
-    assert ctx["ok"] is True and len(ctx["cues"]) >= 5
+        # Keep-alive reuse across /api/v1/schema and /api/v1/voice/context
+        st, hdrs, schema = client.get_json("/api/v1/schema", corr_id="test0001")
+        assert st == 200 and schema.get("schema") == "kukui.api/1"
+        assert hdrs.get("x-correlation-id") == "test0001"
+        assert "/api/v1/voice/event" in schema["endpoints"]["POST"]
 
-    t0 = time.monotonic()
-    req = urllib.request.Request(
-        f"{base}/voice/cue",
-        data=json.dumps({"cue": "confirmation"}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=1.5) as r:
+        st, _h, ctx = client.get_json("/voice/context")
+        assert st == 200 and ctx["ok"] is True and len(ctx["cues"]) >= 5
+        for k in ("voice", "room", "audio", "display", "cues"):
+            assert k in ctx, f"Missing {k} in /voice/context"
+
+        t0 = time.monotonic()
+        st, _h, cue_res = client.post_json("/voice/cue", {"cue": "confirmation"})
         cue_ms = (time.monotonic() - t0) * 1000.0
-        assert r.status == 200 and cue_ms < 100.0, f"Slow /voice/cue: {cue_ms:.1f}ms"
-        assert json.loads(r.read().decode())["ok"] is True
+        assert st == 200 and cue_res["ok"] is True and cue_ms < 100.0
 
-    req2 = urllib.request.Request(
-        f"{base}/voice/action",
-        data=json.dumps({"action": "show_voice_card", "title": "Test", "summary": "OK"}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req2, timeout=1.5) as r:
-        assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+        st, _h, act_res = client.post_json(
+            "/voice/action",
+            {"action": "show_voice_card", "title": "Test", "summary": "OK"},
+        )
+        assert st == 200 and act_res["ok"] is True
 
-    req_bad = urllib.request.Request(
-        f"{base}/voice/action",
-        data=json.dumps({"action": "invalid_noop"}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        urllib.request.urlopen(req_bad, timeout=1.5)
-        raise AssertionError("Expected HTTP 400 on invalid_noop action")
-    except urllib.error.HTTPError as exc:
-        assert exc.code == 400
-    print(f"  [PASS] Voice /voice/context, /voice/cue ({cue_ms:.1f} ms), and /voice/action contract")
+        # Transition out of playback_finished using monotonic_ns (verifying clock-domain safety),
+        # then verify live doubao_asr caption -> status.json -> idle cleanup
+        ev_corr = "testcap1"
+        st_l, _h, ev_l = client.post_json(
+            "/voice/event",
+            {
+                "source": "satellite",
+                "phase": "listening",
+                "status": "ok",
+                "corr_id": ev_corr,
+                "emitted_ns": str(time.monotonic_ns()),
+            },
+            corr_id=ev_corr,
+        )
+        assert st_l == 200 and ev_l["event"]["phase"] == "listening"
+
+        st, hdrs, ev_res = client.post_json(
+            "/voice/event",
+            {
+                "source": "doubao_asr",
+                "phase": "listening",
+                "status": "ok",
+                "summary": "测试实时字幕",
+                "transcript": "测试实时字幕",
+                "is_final": False,
+                "corr_id": ev_corr,
+                "emitted_ns": str(time.monotonic_ns()),
+            },
+            corr_id=ev_corr,
+        )
+        assert st == 200 and ev_res["ok"] is True and hdrs.get("x-correlation-id") == ev_corr
+        assert ev_res["event"].get("transcript") == "测试实时字幕"
+        assert ev_res["event"].get("is_final") == "false"
+        client.post_json(
+            "/voice/event",
+            {"source": "satellite", "phase": "idle", "status": "ok", "emitted_ns": str(time.monotonic_ns())},
+        )
+
+        # Validation & security: 400 error_code, 403 browser Origin, 413 payload_too_large
+        st_bad, _h, err_bad = client.post_json("/voice/action", {"action": "invalid_noop"})
+        assert st_bad == 400 and err_bad["ok"] is False and err_bad.get("api_version") == 1
+
+        st_org, _h, err_org = client.post_json(
+            "/voice/event", {"phase": "idle"}, extra_headers={"Origin": "http://evil.local"}
+        )
+        assert st_org == 403 and err_org.get("error_code") == "browser_origin_forbidden"
+
+        st_big, _h, err_big = client.post_json("/voice/event", {"summary": "x" * 20000})
+        assert st_big == 413 and err_big.get("error_code") == "payload_too_large"
+
+        # Legacy unprefixed URL backward compatibility check
+        with urllib.request.urlopen(f"{base}/voice/context", timeout=1.5) as r:
+            assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+
+        # Optional doubao-asr /api/v1/health & /api/v1/schema check
+        asr_client = KukuiApiClient(DEFAULT_DOUBAO_METRICS_URL, client_name="test-daemons", timeout_s=1.0)
+        try:
+            ast, ahdrs, ahealth = asr_client.get_json("/health")
+            assert ast == 200 and ahealth.get("api_version") == 1 and ahealth.get("service") == "doubao-asr"
+            assert ahdrs.get("x-kukui-api-version") == "1"
+            ast2, _ah, aschema = asr_client.get_json("/schema")
+            assert ast2 == 200 and aschema.get("schema") == "kukui.api/1"
+        except (OSError, urllib.error.URLError):
+            print("  [SKIP] doubao-asr metrics not running on 127.0.0.1:10301")
+        finally:
+            asr_client.close()
+
+        print(f"  [PASS] kukui.api/1 contracts (/schema, keep-alive, /voice/cue {cue_ms:.1f} ms, CSRF/size guards, captions)")
+    finally:
+        client.close()
 
 
 def test_multiview_confusion_matrix() -> None:
