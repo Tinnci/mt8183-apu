@@ -1,0 +1,6 @@
+[Unit]
+Description=Capture fault context for %i into bounded cold JSONL blackbox
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/mtk-apu/kukui_fault_capture.py --user %i
