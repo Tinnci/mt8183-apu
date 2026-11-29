@@ -35,12 +35,24 @@ def test_normalize_and_filter() -> None:
             "__REALTIME_TIMESTAMP": "1795929002000000",
             "PRIORITY": "3",
             "CONTAINER_NAME": "homeassistant",
-            "MESSAGE": "2026-11-29 ERROR something failed",
+            "MESSAGE": "2026-11-29 17:02:44.873+08:00 ERROR (MainThread) [homeassistant] something failed",
+        }),
+        json.dumps({
+            "__REALTIME_TIMESTAMP": "1795929003000000",
+            "PRIORITY": "3",
+            "CONTAINER_NAME": "doubao-asr",
+            "MESSAGE": "INFO:wyoming_doubao_asr.client:Doubao ASR streaming request started",
+        }),
+        json.dumps({
+            "__REALTIME_TIMESTAMP": "1795929004000000",
+            "PRIORITY": "3",
+            "CONTAINER_NAME": "homeassistant",
+            "MESSAGE": "\x1b[33m2026-11-29 17:02:44.873+08:00 WARNING (MainThread) [custom_components.tcl_udp_ac] timeout\x1b[0m",
         }),
     ]
 
     all_rows = kukui_logctl.query_recent_logs(_journal_lines=sample_lines, max_priority=6)
-    assert len(all_rows) == 3
+    assert len(all_rows) == 5
     assert all_rows[0]["svc"] == "vp6-proximity"
     assert all_rows[0]["corr_id"] == "deadbeef"
     assert all_rows[0]["fields"] == {"conf": 0.91}
@@ -51,14 +63,28 @@ def test_normalize_and_filter() -> None:
 
     assert all_rows[2]["svc"] == "homeassistant"
     assert all_rows[2]["lvl"] == "ERROR"
+    assert all_rows[2]["prio"] == "3"
     assert all_rows[2]["corr_id"] == ""
+
+    assert all_rows[3]["svc"] == "doubao-asr"
+    assert all_rows[3]["lvl"] == "INFO"
+    assert all_rows[3]["prio"] == "6"
+
+    assert all_rows[4]["svc"] == "homeassistant"
+    assert all_rows[4]["lvl"] == "WARNING"
+    assert all_rows[4]["prio"] == "4"
+    assert "\x1b[" not in all_rows[4]["msg"]
 
     corr_rows = kukui_logctl.query_recent_logs(_journal_lines=sample_lines, corr_id="deadbeef")
     assert len(corr_rows) == 2
 
+    warn_rows = kukui_logctl.query_recent_logs(_journal_lines=sample_lines, max_priority=4)
+    assert [r["svc"] for r in warn_rows] == ["ha-shell", "homeassistant", "homeassistant"]
+
     err_rows = kukui_logctl.query_recent_logs(_journal_lines=sample_lines, max_priority=3)
     assert len(err_rows) == 1
     assert err_rows[0]["svc"] == "homeassistant"
+    assert err_rows[0]["lvl"] == "ERROR"
 
     assert "ha-shell" in kukui_logctl.SERVICE_MATCHERS
     assert kukui_logctl.SERVICE_MATCHERS["homeassistant"] == ("CONTAINER_NAME", "homeassistant")

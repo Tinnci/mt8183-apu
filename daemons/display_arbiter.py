@@ -437,8 +437,9 @@ def discover_physical_input_devices() -> list[tuple[str, str]]:
 class PhysicalInputMonitor:
     """Passive non-blocking evdev listener triggering Tier-5 PHYSICAL arbiter events."""
 
-    def __init__(self, debounce_s: float = 0.5) -> None:
+    def __init__(self, debounce_s: float = 0.5, power_debounce_s: float = 0.08) -> None:
         self.debounce_s = debounce_s
+        self.power_debounce_s = power_debounce_s
         self._fds: dict[int, tuple[str, str]] = {}
         self._last_trigger_ts: float = 0.0
         self._last_power_ts: float = 0.0
@@ -489,7 +490,7 @@ class PhysicalInputMonitor:
             elif ev_type == EV_ABS and ev_code in ABS_TOUCH_CODES and ev_val >= 0:
                 saw_activity = True
 
-        if saw_power and (now - self._last_power_ts) >= self.debounce_s:
+        if saw_power and (now - self._last_power_ts) >= self.power_debounce_s:
             self._last_power_ts = now
             self._last_trigger_ts = now
             asyncio.create_task(callback(f"power_button:{dev_name}", True))

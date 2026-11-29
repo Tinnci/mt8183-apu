@@ -5,6 +5,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+EnvironmentFile=-%h/.config/kukui-display/vp6-vad.env
 ExecStart=/usr/bin/python3 /opt/mtk-apu/vp6_vad_proxy.py --listen-port 10401 --upstream-port 10400
 Restart=always
 RestartSec=3

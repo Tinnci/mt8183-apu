@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import re
 import subprocess
 import sys
 from typing import Any, Optional
@@ -33,6 +34,32 @@ PRIO_TO_LEVEL = {
     "6": "INFO",
     "7": "DEBUG",
 }
+
+LEVEL_TO_PRIO = {
+    "CRITICAL": "2",
+    "ERROR": "3",
+    "WARNING": "4",
+    "WARN": "4",
+    "INFO": "6",
+    "DEBUG": "7",
+}
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PY_LOG_RE = re.compile(r"^(CRITICAL|ERROR|WARNING|WARN|INFO|DEBUG):")
+_HA_LOG_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2})?\s+"
+    r"(CRITICAL|ERROR|WARNING|INFO|DEBUG)\b"
+)
+
+
+def _infer_plain_level_and_prio(raw_msg: str, default_prio: str) -> tuple[str, str]:
+    """Infer true log level/priority from plain container stderr lines (e.g., Docker journald)."""
+    cleaned = _ANSI_RE.sub("", raw_msg).lstrip()
+    match = _PY_LOG_RE.match(cleaned) or _HA_LOG_RE.match(cleaned)
+    if match:
+        lvl = "WARNING" if match.group(1) == "WARN" else match.group(1)
+        return lvl, LEVEL_TO_PRIO.get(lvl, default_prio)
+    return PRIO_TO_LEVEL.get(default_prio, "INFO"), default_prio
 
 
 def _decode_message(raw: Any) -> str:
@@ -90,10 +117,10 @@ def normalize_journal_entry(entry: dict[str, Any]) -> dict[str, Any]:
             fields = {**fields, "exc": parsed["exc"]}
     else:
         svc = str(default_svc)
-        lvl = PRIO_TO_LEVEL.get(prio, "INFO")
+        lvl, prio = _infer_plain_level_and_prio(raw_msg, prio)
         event = str(entry.get("SYSLOG_IDENTIFIER") or svc)
         corr_id = ""
-        msg = raw_msg
+        msg = _ANSI_RE.sub("", raw_msg)
         fields = {}
 
     return {

@@ -59,10 +59,38 @@ Callers (`doubao-asr` on interim/final results, `wyoming-satellite/voice-event.p
 
 When Wyoming receives the TTS answer (`synthesize`), `voice-event.py synthesize` posts `phase: "speaking"` with `"response"` (up to 240 chars); `kukui-display-agent` carries both `transcript` (user query) and `response` (assistant reply) across `speaking -> playback_finished` with a 3000 ms terminal hold and timer-driven cleanup at `expires_ms`.
 
-Projected into tmpfs `/run/user/<uid>/kukui-display/status.json` under `voice_activity`:
-- `phase`: `idle | listening | stt | thinking | speaking | paused | resume | error | no_input | playback_finished`
+Projected into tmpfs `/run/user/<uid>/kukui-display/status.json` under `voice_activity` (legacy `status.ini` has been retired):
+- `phase`: `idle | listening | stt | thinking | searching | executing | clarifying | confirming | speaking | paused | resume | error | no_input | playback_finished`
 - `source`, `summary`, `detail`, `transcript`, `response`, `is_final` (`bool`), `corr_id`, `expires_ms`, `motion`
+
+### Real-Time Push & Unified Control Endpoints
+- `GET /api/v1/events/stream`: Server-Sent Events (`text/event-stream`) streaming `event: status` and `event: dashboard` notifications to `ha-shell` (`GFileMonitor` on `status.json` remains as automatic fallback).
+- `POST /api/v1/display/power-key`: Unified Tier-5 `PHYSICAL` handler for `{"action": "single" | "double"}` (`single` toggles `ACTIVE <-> STANDBY`; `double` switches to `OFF`), replacing duplicate `evdev` handling inside `ha-shell`. `kukui-display-agent` uses persistent `dbus_next` session D-Bus control (`DisplayHardwareController`) with `gdbus` fallback.
+- **In-Process Satellite & PipeWire WebRTC AEC:** `wyoming_log_wrapper.py` handles `voice-event.py` / `wake-display.sh` callbacks in-process over HTTP/1.1 keep-alive (`inproc_hooks: true`), `mic-command-wrapper.sh` captures natively from `kukui_aec_source`, and `EarconEngine.stop_active()` kills matching PipeWire `kukui-tts` / `kukui-cue-*` sink-inputs via `pactl`.
+
+### Opt-In Redacted Turn Evaluation Traces
+- Disabled by default (`KUKUI_EVAL_TRACES=0`). No raw speech or LLM replies are written to `journald` or eMMC.
+- `GET /api/v1/eval/traces?include_text=1&limit=50`: inspect RAM-buffered traces (scrubbed of phone numbers, emails, and bearer/API tokens; annotated with stage timings and anomalies `slow_e2e`, `retry_15s`, `barge_in`, `dropped_event`, `truncated_response`).
+- `POST /api/v1/eval/traces/config`: toggle `{"enabled": true|false, "mode": "anomalies"|"all"}` at runtime; analyze offline with `tools/analyze_voice_traces.py`.
 
 ### Privacy & Ordering Invariants
 - Live/final `transcript` and assistant `response` strings live **only in RAM/tmpfs** (`voice_activity` for the active turn) and **must never** be written to `voice_events` history ring buffers, `journald`, or container logs.
 - All local callers (`voice-event.py`, `snd-command-wrapper.sh`, Python/container publishers) emit monotonic nanoseconds (`time.monotonic_ns()`). `_set_voice_event` enforces `emitted_ns` monotonic ordering strictly within the same `(source, clock_scale)` so cross-source transitions (`doubao_asr` / `satellite` / `snd-command`) are never dropped.
+
+## Diagnostic Logging & Runtime Log-Level Control
+
+All components emit logs into RAM `journald` (structured JSON `{"svc","lvl","event","msg","corr_id","fields"}` for host daemons/`ha-shell`, or container logs normalized by `kukui_logctl.py`) and are queryable uniformly via `python3 /opt/mtk-apu/kukui_logctl.py` or `GET /api/v1/logs/recent`.
+
+| Component | Startup Env / Config | CLI / Live Control | Key Diagnostic Events |
+|---|---|---|---|
+| `vp6-vad-proxy` | `VP6_LOG_LEVEL` or `KUKUI_LOG_LEVEL` (`~/.config/kukui-display/vp6-vad.env`) | `--debug`, `kill -USR2` | `startup`, `log_level_changed`, native wake detection + `vp6` ms, Wyoming client connect/disconnect |
+| `wakeword` (Docker) | `wyoming-openwakeword` cmd (`journald` driver, tag `wakeword`) | Container cmd `--debug` | `Ready`, wake-word detections |
+| `wyoming-satellite` | `WYOMING_LOG_LEVEL` or `KUKUI_LOG_LEVEL` (`~/.config/kukui-display/satellite.env`) | `--debug`, `kill -USR2` | `startup`, `log_level_changed`, `voice_hook`, `voice_event_post_failed`, `wake_display_failed`, `voice_error_triggered`, `snd_playback_started`, `snd_playback_finished`, `snd_playback_failed`, `snd_event_post_failed` |
+| `doubao-asr` (Docker) | `/home/user/homeassistant/doubao-asr-data/options.json` (`"debug_logging": true`) | `--log-level INFO\|DEBUG`, `GET :10301/api/v1/metrics` | `Doubao ASR streaming request started/completed` (latencies, frame & char counts; no raw transcript) |
+| `homeassistant` (Docker) | `/home/user/homeassistant/config/configuration.yaml` (`logger.logs`: `custom_components.llm_gateway: info`, `custom_components.edge_tts: info`, `homeassistant.components.assist_pipeline: info`) | `POST http://127.0.0.1:8123/api/services/logger/set_level` | Assist pipeline runs, `llm_gateway` model route/iteration/tool calls, `Edge TTS synthesized` (`voice`, `chars`, `bytes`, `elapsed_ms`) |
+| `kukui-display-agent` | `KUKUI_LOG_LEVEL` (`~/.config/kukui-display/agent.env`) | `GET /api/v1/logs/level`, `POST /api/v1/logs/level` (`DEBUG\|INFO\|WARNING\|ERROR\|toggle`), `kill -USR2` | `startup`, `log_level_changed`, `voice_phase_transition`, `voice_interim_update`, `voice_event_dropped` (`drop_reason`), `voice_event_expired`, `http_error`, `ha_ws_connected`, `ha_ws_disconnected` |
+| `ha-shell` | `HA_SHELL_LOG_LEVEL` (`~/.config/ha-shell/env` sourced by `ha-shell-session`) | `--debug`, `--log-level=<level>`, `gapplication action io.github.tinnci.HaShell set-log-level "'debug'"` | `startup`, `log_level_changed`, `status_watch_attached`, `status_file_event`, `dashboard_watch_attached`, `dashboard_state_changed`, `dashboard_refresh_failed`, `voice_state_changed`, `overlay_mode_changed`, `voice_auto_dismiss` |
+
+- `GET /api/v1/logs/level` -> `{"ok": true, "api_version": 1, "level": "INFO", "debug": false}`.
+- `POST /api/v1/logs/level` with `{"level": "DEBUG"|"INFO"|"WARNING"|"ERROR"|"toggle"}` -> returns updated level or `400 invalid_log_level`.
+- `GET /api/v1/voice/events` includes `"corr_id"` and, when an event is ignored or rejected, `"dropped": true` and `"drop_reason"` (e.g., `playback_id_mismatch`, `clock_order_dropped`, `invalid_emitted_ns`, `doubao_asr_late`, `wake_detector_ready_ignored`, `cue_only`) without storing raw transcript or response text.

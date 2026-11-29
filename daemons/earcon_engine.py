@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -82,6 +84,55 @@ def read_json_snapshot(path: str | Path, max_age_s: float = 15.0) -> dict[str, A
         return {}
 
 
+_SINK_INPUT_RE = re.compile(r"^Sink Input #(\d+)")
+_APP_NAME_RE = re.compile(r'application\.name\s*=\s*"([^"]+)"')
+
+
+async def _kill_pipewire_streams(prefixes: tuple[str, ...] = ("kukui-tts", "kukui-cue-")) -> int:
+    """Terminate matching PipeWire/PulseAudio sink-inputs directly via pactl (race-free)."""
+    killed = 0
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "pactl",
+            "list",
+            "sink-inputs",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), 0.5)
+    except (OSError, TimeoutError, asyncio.CancelledError):
+        return 0
+    if proc.returncode != 0 or not stdout:
+        return 0
+
+    current_id: str | None = None
+    matching_ids: list[str] = []
+    for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
+        m_id = _SINK_INPUT_RE.match(raw_line.strip())
+        if m_id:
+            current_id = m_id.group(1)
+            continue
+        if current_id is not None:
+            m_app = _APP_NAME_RE.search(raw_line)
+            if m_app and m_app.group(1).startswith(prefixes):
+                matching_ids.append(current_id)
+                current_id = None
+
+    for sid in matching_ids:
+        with contextlib.suppress(OSError, TimeoutError):
+            kproc = await asyncio.create_subprocess_exec(
+                "pactl",
+                "kill-sink-input",
+                sid,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(kproc.wait(), 0.4)
+            if kproc.returncode == 0:
+                killed += 1
+    return killed
+
+
 class EarconEngine:
     """Preloads earcon WAVs into RAM (~160 KB) and launches low-latency pw-cat playback."""
 
@@ -124,10 +175,12 @@ class EarconEngine:
             pass
 
     async def stop_active(self) -> dict[str, Any]:
-        """Stop resident cue process and tracked kukui-tts PID directly (<10 ms)."""
+        """Stop PipeWire streams, resident cue process, and tracked kukui-tts PID."""
         t0 = time.monotonic()
         cue_killed = False
         tts_killed = False
+
+        pw_killed = await _kill_pipewire_streams(("kukui-tts", "kukui-cue-"))
 
         proc = self.active_cue_proc
         self.active_cue_proc = None
@@ -154,10 +207,28 @@ class EarconEngine:
             except OSError:
                 pass
 
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        LOG.info(
+            "playback stopped (pw=%d cue=%s tts=%s elapsed=%.2fms)",
+            pw_killed,
+            cue_killed,
+            tts_killed,
+            elapsed_ms,
+            extra={
+                "event": "playback_stopped",
+                "fields": {
+                    "pw_inputs_killed": pw_killed,
+                    "cue_killed": cue_killed,
+                    "tts_killed": tts_killed,
+                    "elapsed_ms": elapsed_ms,
+                },
+            },
+        )
         return {
+            "pw_inputs_killed": pw_killed,
             "cue_killed": cue_killed,
             "tts_killed": tts_killed,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "elapsed_ms": elapsed_ms,
         }
 
     async def play_cue(

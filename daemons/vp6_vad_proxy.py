@@ -56,6 +56,21 @@ except ImportError:  # pragma: no cover - standalone fallback
         return logging.getLogger(service)
 
 LOG = logging.getLogger("vp6-vad-proxy")
+_VALID_LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "WARN": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def _resolve_log_level(debug_flag: bool) -> int:
+    if debug_flag:
+        return logging.DEBUG
+    raw = os.environ.get("VP6_LOG_LEVEL") or os.environ.get("KUKUI_LOG_LEVEL") or "INFO"
+    return _VALID_LOG_LEVELS.get(raw.strip().upper(), logging.INFO)
 
 # 16 selected DFT bin indices out of 256 samples @ 16 kHz (62.5 Hz / bin):
 # - [0..1]   : 62.5 Hz, 125 Hz     (low AC/fan rumble)
@@ -1023,6 +1038,23 @@ class WyomingVADProxyServer:
                 loop.add_signal_handler(sig, self.stop_event.set)
             except NotImplementedError:
                 pass
+        if hasattr(signal, "SIGUSR2"):
+            def _toggle_debug() -> None:
+                root = logging.getLogger()
+                next_level = logging.INFO if root.level <= logging.DEBUG else logging.DEBUG
+                root.setLevel(next_level)
+                LOG.info(
+                    "log level changed via SIGUSR2",
+                    extra={
+                        "event": "log_level_changed",
+                        "fields": {"level": logging.getLevelName(next_level), "reason": "SIGUSR2"},
+                    },
+                )
+
+            try:
+                loop.add_signal_handler(signal.SIGUSR2, _toggle_debug)
+            except NotImplementedError:
+                pass
 
         await asyncio.to_thread(self.mqtt.ensure_connected)
         maint_task = asyncio.create_task(self._maintenance_loop())
@@ -1103,7 +1135,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    configure_logging("vp6-vad-proxy", level=logging.DEBUG if args.debug else logging.INFO)
+    level = _resolve_log_level(args.debug)
+    configure_logging("vp6-vad-proxy", level=level)
+    LOG.info(
+        "starting vp6-vad-proxy",
+        extra={
+            "event": "startup",
+            "fields": {"level": logging.getLevelName(level), "mode": args.mode},
+        },
+    )
     proxy = WyomingVADProxyServer(args)
     try:
         asyncio.run(proxy.serve())
