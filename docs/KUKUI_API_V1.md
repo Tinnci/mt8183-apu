@@ -4,9 +4,9 @@ Standardized local HTTP/1.1 + tmpfs contract across Kukui voice, ASR, display ar
 
 ## Services & Base URLs
 
-| Service | Default Base URL | Env Override(s) | Keep-Alive |
+| Service | Default Endpoint(s) | Env Override(s) | Keep-Alive |
 |---|---|---|---|
-| `kukui-display-agent` | `http://127.0.0.1:10710` | `KUKUI_AGENT_URL`, `AGENT_BASE_URL` | HTTP/1.1 (up to 64 req/conn) |
+| `kukui-display-agent` | `unix://$XDG_RUNTIME_DIR/kukui-display/agent.sock` (`0600`, host local) + `http://127.0.0.1:10710` (Docker/TCP) | `KUKUI_AGENT_SOCKET`, `KUKUI_AGENT_URL`, `AGENT_BASE_URL` | HTTP/1.1 (up to 64 req/conn) |
 | `doubao-asr` (diagnostics HTTP) | `http://127.0.0.1:10301` | `--metrics-uri` | HTTP/1.0/1.1 (`Connection: close`) |
 
 - Canonical path prefix: `/api/v1/*`.
@@ -64,9 +64,15 @@ Projected into tmpfs `/run/user/<uid>/kukui-display/status.json` under `voice_ac
 - `source`, `summary`, `detail`, `transcript`, `response`, `is_final` (`bool`), `corr_id`, `expires_ms`, `motion`
 
 ### Real-Time Push & Unified Control Endpoints
-- `GET /api/v1/events/stream`: Server-Sent Events (`text/event-stream`) streaming `event: status` and `event: dashboard` notifications to `ha-shell` (`GFileMonitor` on `status.json` remains as automatic fallback).
-- `POST /api/v1/display/power-key`: Unified Tier-5 `PHYSICAL` handler for `{"action": "single" | "double"}` (`single` toggles `ACTIVE <-> STANDBY`; `double` switches to `OFF`), replacing duplicate `evdev` handling inside `ha-shell`. `kukui-display-agent` uses persistent `dbus_next` session D-Bus control (`DisplayHardwareController`) with `gdbus` fallback.
-- **In-Process Satellite & PipeWire WebRTC AEC:** `wyoming_log_wrapper.py` handles `voice-event.py` / `wake-display.sh` callbacks in-process over HTTP/1.1 keep-alive (`inproc_hooks: true`), `mic-command-wrapper.sh` captures natively from `kukui_aec_source`, and `EarconEngine.stop_active()` kills matching PipeWire `kukui-tts` / `kukui-cue-*` sink-inputs via `pactl`.
+- `GET /api/v1/events/stream`: Server-Sent Events (`text/event-stream`) over UDS/TCP streaming:
+  - `event: status`: includes inline `voice_activity` snapshot when active (`ha-shell` triggers full sync + model update).
+  - `event: voice_delta`: inline partial ASR `voice_activity` updates delivered directly to `ha-shell` in RAM without rewriting or re-reading `status.json`.
+  - `event: dashboard`: triggers `ha_layer_dashboard_refresh()` in `ha-shell`.
+  (`GFileMonitor` on `status.json` and `dashboard.json` remains active as automatic fallback.)
+- `GET /api/v1/faults`: returns bounded JSONL crash snapshots captured via systemd `OnFailure=kukui-fault-capture@%n.service` (filterable by `?unit=...&limit=...`). Also inspectable via `kukui_logctl.py faults`. Optional off-device `>=WARNING` / fault forwarding can be configured via `~/.config/kukui-display/remote-log.env` (`KUKUI_REMOTE_SYSLOG_HOST` UDP RFC 5424 or `KUKUI_REMOTE_LOG_URL`).
+- `POST /api/v1/display/power-key`: Unified Tier-5 `PHYSICAL` handler for `{"action": "single" | "double"}` (`single` toggles `ACTIVE <-> STANDBY`; `double` switches to `OFF`), replacing duplicate `evdev` handling inside `ha-shell`. `kukui-display-agent` uses persistent `dbus_next` session D-Bus control (`DisplayHardwareController`) with `gdbus` fallback; dead `gsd-color` `gsettings` calls were removed and HTTP routing/voice state live in modular `http_router.py` and `voice_state_machine.py`.
+- **In-Process Satellite, Playback & Disconnect Grace:** `wyoming_log_wrapper.py` handles `voice-event.py` / `wake-display.sh` callbacks (`inproc_hooks: true`), `snd-command-wrapper.sh` TTS playback + 80 ms PCM RMS updates (`inproc_snd: true`, `WYOMING_INPROC_SND=1`) over UDS keep-alive with `<2 ms` `SIGUSR1` barge-in abort, `mic-command-wrapper.sh` captures natively from `kukui_aec_source`, and `voice-error.sh disconnected` waits for `KUKUI_DISCONNECT_GRACE_SECONDS` (default `5.0 s`) so transient HA restarts cancel cleanly without noisy alert audio.
+- **Offline Edge TTS Fallback (`hass-edge-tts`):** Short confirmation phrases (`<= 32` chars) are cached in a bounded 64-entry RAM LRU; on `NoAudioReceived` or WAN timeout/network error, semantic fallback clips from `/config/tts_fallback/` (`EDGE_TTS_FALLBACK_DIR`) are served with `fallback_used: true` in `DATA_LAST_SYNTHESIS_TRACE`.
 
 ### Opt-In Redacted Turn Evaluation Traces
 - Disabled by default (`KUKUI_EVAL_TRACES=0`). No raw speech or LLM replies are written to `journald` or eMMC.

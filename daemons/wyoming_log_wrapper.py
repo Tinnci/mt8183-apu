@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Launcher wrapper for wyoming_satellite: structured logging, SIGUSR2 toggle, and in-process HTTP keep-alive hooks."""
+"""Launcher wrapper for wyoming_satellite: structured logging, SIGUSR1/2 handlers, UDS/HTTP hooks, and in-proc snd."""
 from __future__ import annotations
 
+import array
 import asyncio
+import atexit
 import contextlib
+import datetime as dt
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import sys
 import time
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 from urllib.parse import urlsplit
 import uuid
 
@@ -41,6 +46,85 @@ def _resolve_startup_level(argv: list[str]) -> tuple[int, bool]:
         return logging.DEBUG, True
     raw = os.environ.get("WYOMING_LOG_LEVEL") or os.environ.get("KUKUI_LOG_LEVEL") or "INFO"
     return _LEVEL_MAP.get(raw.strip().upper(), logging.INFO), False
+
+
+def pcm_level(data: bytes, sample_width: int = 2) -> float:
+    """Return bounded PCM RMS amplitude (0.0..1.0), matching audio-level.py."""
+    usable = len(data) - (len(data) % sample_width)
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h" if sample_width == 2 else "i")
+    samples.frombytes(data[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    mean_sq = sum(value * value for value in samples) / len(samples)
+    return min(1.0, math.sqrt(mean_sq) / float(2 ** (sample_width * 8 - 1)))
+
+
+class _SatelliteAudioEnv:
+    """Mtime-cached reader for ~/.config/kukui-display/satellite.env playback settings."""
+
+    def __init__(self, env_path: Path | None = None) -> None:
+        self.env_path = env_path or Path(
+            os.environ.get("KUKUI_VOICE_ENV", str(Path.home() / ".config" / "kukui-display" / "satellite.env"))
+        )
+        self._cached_mtime_ns: int = -1
+        self._values: dict[str, str] = {}
+
+    def _load(self) -> dict[str, str]:
+        try:
+            st = self.env_path.stat()
+            if st.st_mtime_ns == self._cached_mtime_ns:
+                return self._values
+            parsed: dict[str, str] = {}
+            for raw in self.env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                parsed[k.strip()] = v.strip().strip('"').strip("'")
+            self._values = parsed
+            self._cached_mtime_ns = st.st_mtime_ns
+        except OSError:
+            pass
+        return self._values
+
+    def get(self, key: str, default: str) -> str:
+        env_vals = self._load()
+        if key in os.environ and os.environ[key] != "":
+            return os.environ[key]
+        val = env_vals.get(key)
+        return val if val not in (None, "") else default
+
+    def playback_params(self, *, now_hour: int | None = None) -> dict[str, Any]:
+        sink = self.get("KUKUI_SND_SINK", "kukui_voice_sink")
+        device = self.get("KUKUI_SND_DEVICE", "default")
+        muted = self.get("KUKUI_AUDIO_MUTED", "0") == "1"
+        night_mode = self.get("KUKUI_NIGHT_MODE", "0") == "1"
+        vol_day = float(self.get("KUKUI_TTS_VOLUME_DAY", "1.0"))
+        vol_night = float(self.get("KUKUI_TTS_VOLUME_NIGHT", "0.72"))
+        day_start = int(self.get("KUKUI_TTS_DAY_START_HOUR", "7"))
+        night_start = int(self.get("KUKUI_TTS_NIGHT_START_HOUR", "22"))
+        if night_mode:
+            target = vol_night
+        else:
+            hour = dt.datetime.now().hour if now_hour is None else now_hour
+            if day_start <= night_start:
+                is_day = day_start <= hour < night_start
+            else:
+                is_day = hour >= day_start or hour < night_start
+            target = vol_day if is_day else vol_night
+        effective_volume = 0.0 if muted else target
+        return {
+            "sink": sink,
+            "device": device,
+            "muted": muted,
+            "target_volume": target,
+            "effective_volume": effective_volume,
+            "set_volume": self.get("KUKUI_TTS_SET_VOLUME", "1") == "1",
+        }
 
 
 def build_voice_event_payload(kind: str, text: str = "") -> dict[str, object]:
@@ -78,17 +162,42 @@ def build_voice_event_payload(kind: str, text: str = "") -> dict[str, object]:
 
 
 class _AgentKeepAliveClient:
-    """Minimal asyncio HTTP/1.1 keep-alive client for Kukui local agent."""
+    """Minimal asyncio HTTP/1.1 keep-alive client preferring host UDS (agent.sock) with TCP fallback."""
 
-    def __init__(self, base_url: str | None = None, *, timeout: float = 0.25) -> None:
-        raw = base_url or os.environ.get("KUKUI_AGENT_URL") or os.environ.get("AGENT_BASE_URL") or "http://127.0.0.1:10710"
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        socket_path: str | Path | None = None,
+        timeout: float = 0.25,
+    ) -> None:
+        raw_env_url = os.environ.get("KUKUI_AGENT_URL") or os.environ.get("AGENT_BASE_URL")
+        raw = base_url or raw_env_url or "http://127.0.0.1:10710"
         parsed = urlsplit(raw)
         self.host = parsed.hostname or "127.0.0.1"
         self.port = int(parsed.port or 10710)
         self.prefix = parsed.path.rstrip("/")
         self.timeout = timeout
+
+        if socket_path is not None:
+            self.socket_path: Path | None = Path(socket_path) if str(socket_path).strip() else None
+        elif base_url is not None or raw_env_url:
+            # Explicit URL overrides automatic Unix socket selection.
+            raw_sock = os.environ.get("KUKUI_AGENT_SOCKET", "").strip()
+            self.socket_path = Path(raw_sock) if raw_sock and raw_sock.lower() not in {"none", "off", "0"} else None
+        else:
+            raw_sock = os.environ.get("KUKUI_AGENT_SOCKET")
+            if raw_sock is None:
+                rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+                self.socket_path = rt / "kukui-display" / "agent.sock"
+            elif raw_sock.strip().lower() in {"", "none", "off", "0"}:
+                self.socket_path = None
+            else:
+                self.socket_path = Path(raw_sock.strip())
+
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._using_unix: bool = False
         self._lock = asyncio.Lock()
 
     def _close_locked(self) -> None:
@@ -97,6 +206,25 @@ class _AgentKeepAliveClient:
                 self._writer.close()
         self._reader = None
         self._writer = None
+        self._using_unix = False
+
+    async def _open_locked(self) -> None:
+        self._close_locked()
+        if self.socket_path is not None and self.socket_path.exists():
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(str(self.socket_path)),
+                    self.timeout,
+                )
+                self._using_unix = True
+                return
+            except OSError:
+                self._close_locked()
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            self.timeout,
+        )
+        self._using_unix = False
 
     async def _send_once(
         self,
@@ -105,16 +233,13 @@ class _AgentKeepAliveClient:
         headers: dict[str, str],
     ) -> tuple[int, str]:
         if self._reader is None or self._writer is None or self._writer.is_closing():
-            self._close_locked()
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                self.timeout,
-            )
+            await self._open_locked()
         assert self._reader is not None and self._writer is not None
         full_path = f"{self.prefix}{path}" if self.prefix else path
+        host_hdr = "localhost" if self._using_unix else f"{self.host}:{self.port}"
         req_lines = [
             f"POST {full_path} HTTP/1.1",
-            f"Host: {self.host}:{self.port}",
+            f"Host: {host_hdr}",
             f"Content-Length: {len(body_bytes)}",
             "Connection: keep-alive",
         ]
@@ -160,9 +285,10 @@ class _AgentKeepAliveClient:
         payload: dict[str, Any] | None = None,
         *,
         corr_id: str = "",
+        client_name: str = "wyoming-satellite",
     ) -> tuple[bool, str, float]:
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
-        headers = {"X-Kukui-Client": "wyoming-satellite"}
+        headers = {"X-Kukui-Client": client_name}
         if payload is not None:
             headers["Content-Type"] = "application/json"
         if corr_id:
@@ -184,8 +310,325 @@ class _AgentKeepAliveClient:
         return False, "unreachable", round((time.monotonic() - t0) * 1000.0, 2)
 
 
+class _ProcStatusProxy:
+    """Expose underlying subprocess while overriding returncode to 0 after intentional barge-in."""
+
+    def __init__(self, proc: Any, *, is_aborted: Callable[[], bool]) -> None:
+        self._real = proc
+        self._is_aborted = is_aborted
+
+    @property
+    def returncode(self) -> int | None:
+        rc = self._real.returncode
+        if self._is_aborted() and rc is not None:
+            return 0
+        return rc
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+class _InprocSndClient:
+    """In-process replacement for snd-command-wrapper.sh + audio-level.py + curl."""
+
+    _active_clients: set[_InprocSndClient] = set()
+
+    def __init__(
+        self,
+        rate: int,
+        width: int,
+        channels: int,
+        program: str,
+        program_args: list[str],
+        *,
+        logger: logging.Logger,
+        get_client: Callable[[], _AgentKeepAliveClient],
+        get_corr_id: Callable[[], str],
+        env_cfg: _SatelliteAudioEnv | None = None,
+        runtime_dir: Path | None = None,
+    ) -> None:
+        from wyoming.audio import AudioChunkConverter
+
+        self.rate = rate
+        self.width = width
+        self.channels = channels
+        self.program = program
+        self.program_args = program_args
+        self.logger = logger
+        self._get_client = get_client
+        self._get_corr_id = get_corr_id
+        self._env_cfg = env_cfg or _SatelliteAudioEnv()
+        uid = os.getuid() if hasattr(os, "getuid") else 10000
+        self._runtime_dir = runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}"))
+        self._pid_file = self._runtime_dir / "kukui-tts.pid"
+        self._level_path = self._runtime_dir / "kukui-playback-level"
+        self._level_tmp = self._level_path.with_suffix(f".{os.getpid()}.tmp")
+
+        self._chunk_converter = AudioChunkConverter(rate, width, channels)
+        self._proc: Any = None
+        self._real_proc: Any = None
+        self._aborted = False
+        self._playback_id = ""
+        self._backend = "pw-cat"
+        self._last_level_us = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @classmethod
+    def abort_all_active(cls) -> int:
+        count = 0
+        for client in list(cls._active_clients):
+            if client.abort():
+                count += 1
+        return count
+
+    def abort_from_signal(self) -> bool:
+        """Async-signal-safe fast abort triggered from SIGUSR1 handler."""
+        if self._aborted:
+            return False
+        self._aborted = True
+        proc = self._real_proc
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.kill(proc.pid, signal.SIGTERM)
+        return True
+
+    def abort(self) -> bool:
+        already = self._aborted
+        self._aborted = True
+        proc = self._real_proc
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+            if proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+        with contextlib.suppress(OSError):
+            self._pid_file.unlink(missing_ok=True)
+        return not already
+
+    def _build_command(self) -> tuple[str, list[str], dict[str, Any]]:
+        params = self._env_cfg.playback_params()
+        pw_cat = os.environ.get("PW_CAT", "pw-cat")
+        if shutil.which(pw_cat):
+            vol = f"{params['effective_volume']:.4f}".rstrip("0").rstrip(".") or "0"
+            if "." not in vol and vol == "0":
+                vol = "0"
+            return (
+                "pw-cat",
+                [
+                    pw_cat,
+                    "--playback",
+                    "--target",
+                    str(params["sink"]),
+                    "--volume",
+                    vol,
+                    "--latency",
+                    "40ms",
+                    "--media-role",
+                    "Communication",
+                    "--properties",
+                    "application.name=kukui-tts",
+                    "--raw",
+                    "--rate",
+                    str(self.rate),
+                    "--channels",
+                    str(self.channels),
+                    "--format",
+                    "s16" if self.width == 2 else "s32",
+                    "-",
+                ],
+                params,
+            )
+        aplay = os.environ.get("APLAY", "aplay")
+        return (
+            "aplay",
+            [
+                aplay,
+                "-q",
+                "-D",
+                str(params["device"]),
+                "-r",
+                str(self.rate),
+                "-c",
+                str(self.channels),
+                "-f",
+                "S16_LE" if self.width == 2 else "S32_LE",
+                "-t",
+                "raw",
+            ],
+            params,
+        )
+
+    async def _post_snd_event(self, phase: str, status: str) -> bool:
+        corr_id = self._get_corr_id()
+        payload: dict[str, Any] = {
+            "playback_id": self._playback_id,
+            "emitted_ns": str(time.monotonic_ns()),
+            "source": "snd-command",
+            "phase": phase,
+            "status": status,
+        }
+        if corr_id:
+            payload["corr_id"] = corr_id
+        ok, detail, _lat = await self._get_client().post_json(
+            "/api/v1/voice/event",
+            payload,
+            corr_id=corr_id,
+            client_name="snd-command",
+        )
+        if not ok:
+            self.logger.warning(
+                "snd event post failed",
+                extra={
+                    "event": "snd_event_post_failed",
+                    "corr_id": corr_id,
+                    "fields": {"phase": phase, "playback_id": self._playback_id, "error": detail, "inproc": True},
+                },
+            )
+        return ok
+
+    def _publish_level_throttled(self, data: bytes) -> None:
+        now_us = time.monotonic_ns() // 1000
+        if now_us - self._last_level_us < 80000:
+            return
+        self._last_level_us = now_us
+        lvl = pcm_level(data, self.width)
+        with contextlib.suppress(OSError):
+            self._level_tmp.write_text(f"{now_us} {lvl:.8f}\n", encoding="ascii")
+            self._level_tmp.replace(self._level_path)
+
+    async def connect(self) -> None:
+        self._aborted = False
+        self._last_level_us = 0
+        self._playback_id = str(time.monotonic_ns())
+        self._runtime_dir.mkdir(parents=True, exist_ok=True)
+        self._backend, argv, params = self._build_command()
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._real_proc = proc
+        self._proc = _ProcStatusProxy(proc, is_aborted=lambda: self._aborted)
+        _InprocSndClient._active_clients.add(self)
+        with contextlib.suppress(OSError):
+            self._pid_file.write_text(f"{proc.pid}\n", encoding="ascii")
+
+        corr_id = self._get_corr_id()
+        self.logger.info(
+            "TTS playback started",
+            extra={
+                "event": "snd_playback_started",
+                "corr_id": corr_id,
+                "fields": {
+                    "playback_id": self._playback_id,
+                    "backend": self._backend,
+                    "rate": self.rate,
+                    "volume": str(params["target_volume"]),
+                    "inproc": True,
+                },
+            },
+        )
+        task = asyncio.create_task(self._post_snd_event("playback_started", "raw"))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def write_event(self, event: Any) -> None:
+        from wyoming.audio import AudioChunk
+
+        if self._aborted or self._real_proc is None or self._real_proc.stdin is None:
+            return
+        if not AudioChunk.is_type(event.type):
+            return
+        chunk = self._chunk_converter.convert(AudioChunk.from_event(event))
+        try:
+            self._real_proc.stdin.write(chunk.audio)
+            await self._real_proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            if self._aborted:
+                return
+            raise
+        self._publish_level_throttled(chunk.audio)
+
+    async def disconnect(self) -> None:
+        _InprocSndClient._active_clients.discard(self)
+        proc = self._real_proc
+        try:
+            if proc is not None and proc.returncode is None:
+                if proc.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+                await proc.wait()
+        except ProcessLookupError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                self._pid_file.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                self._level_tmp.unlink(missing_ok=True)
+                self._level_path.unlink(missing_ok=True)
+            for t in list(self._bg_tasks):
+                with contextlib.suppress(Exception):
+                    await t
+            self._real_proc = None
+            self._proc = None
+
+        if proc is None:
+            return
+        corr_id = self._get_corr_id()
+        rc = proc.returncode or 0
+        if self._aborted:
+            self.logger.info(
+                "TTS playback aborted",
+                extra={
+                    "event": "snd_playback_aborted",
+                    "corr_id": corr_id,
+                    "fields": {"playback_id": self._playback_id, "backend": self._backend, "inproc": True},
+                },
+            )
+        elif rc == 0:
+            http_ok = await self._post_snd_event("playback_finished", "ok")
+            self.logger.info(
+                "TTS playback finished",
+                extra={
+                    "event": "snd_playback_finished",
+                    "corr_id": corr_id,
+                    "fields": {
+                        "playback_id": self._playback_id,
+                        "backend": self._backend,
+                        "exit_code": 0,
+                        "http_ok": http_ok,
+                        "inproc": True,
+                    },
+                },
+            )
+        else:
+            self.logger.warning(
+                "TTS playback exited non-zero",
+                extra={
+                    "event": "snd_playback_failed",
+                    "corr_id": corr_id,
+                    "fields": {
+                        "playback_id": self._playback_id,
+                        "backend": self._backend,
+                        "exit_code": rc,
+                        "inproc": True,
+                    },
+                },
+            )
+            await self._post_snd_event("playback_failed", str(rc))
+
+    async def __aenter__(self) -> _InprocSndClient:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        await self.disconnect()
+
+
 class _InprocHookDispatcher:
-    """In-process replacement for voice-event.py and wake-display.sh hook subprocesses."""
+    """In-process replacement for voice-event.py, wake-display.sh, and disconnect grace timer."""
 
     def __init__(self, logger: logging.Logger, orig_runner: Any) -> None:
         self.logger = logger
@@ -193,12 +636,17 @@ class _InprocHookDispatcher:
         self._client: _AgentKeepAliveClient | None = None
         self._corr_id: str = ""
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._disconnect_grace_task: asyncio.Task[None] | None = None
+        self._grace_seconds = float(os.environ.get("KUKUI_DISCONNECT_GRACE_SECONDS", "5.0"))
         self._corr_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/10000")) / "kukui-display" / "voice-corr-id"
 
     def _get_client(self) -> _AgentKeepAliveClient:
         if self._client is None:
             self._client = _AgentKeepAliveClient()
         return self._client
+
+    def _get_corr_id(self) -> str:
+        return self._corr_id
 
     def _resolve_corr_id(self, kind: str) -> str:
         if kind != "listening" and self._corr_id:
@@ -210,6 +658,33 @@ class _InprocHookDispatcher:
             self._corr_path.write_text(cid, encoding="utf-8")
         return cid
 
+    def on_server_connected(self) -> bool:
+        """Cancel pending disconnect audio error if HA reconnects within the grace window."""
+        task = self._disconnect_grace_task
+        if task is not None and not task.done():
+            task.cancel()
+            self._disconnect_grace_task = None
+            self.logger.info(
+                "HA reconnected within disconnect grace window; alert suppressed",
+                extra={"event": "voice_disconnect_grace_cancelled", "fields": {"grace_s": self._grace_seconds}},
+            )
+            return True
+        self._disconnect_grace_task = None
+        return False
+
+    async def _run_disconnect_grace(self, command: list[str], command_input: Any) -> None:
+        try:
+            await asyncio.sleep(max(0.0, self._grace_seconds))
+        except asyncio.CancelledError:
+            return
+        self._disconnect_grace_task = None
+        self.logger.warning(
+            "HA remained disconnected after %.1fs grace; playing error alert",
+            self._grace_seconds,
+            extra={"event": "voice_disconnect_grace_expired", "fields": {"grace_s": self._grace_seconds}},
+        )
+        await self.orig_runner(command, command_input)
+
     async def _fallback_script(self, script_name: str, arg: str, *, wait: bool) -> None:
         base_dir = Path(__file__).resolve().parent
         # Fall back to standard wyoming_satellite dir when running from /opt/mtk-apu in tests.
@@ -219,7 +694,9 @@ class _InprocHookDispatcher:
                 base_dir = alt.parent
         script = str(base_dir / script_name)
         proc = await asyncio.create_subprocess_exec(
-            "/bin/sh", script, arg,
+            "/bin/sh",
+            script,
+            arg,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -252,6 +729,19 @@ class _InprocHookDispatcher:
             return
 
         joined = " ".join(command)
+        if "voice-error.sh" in joined and command[-1] == "disconnected":
+            if self._grace_seconds > 0:
+                if self._disconnect_grace_task is None or self._disconnect_grace_task.done():
+                    self.logger.info(
+                        "HA disconnected; starting %.1fs grace timer",
+                        self._grace_seconds,
+                        extra={"event": "voice_disconnect_grace_started", "fields": {"grace_s": self._grace_seconds}},
+                    )
+                    self._disconnect_grace_task = asyncio.create_task(
+                        self._run_disconnect_grace(command, command_input)
+                    )
+                return
+
         if "wake-display.sh" in joined:
             cid = self._corr_id
             task = asyncio.create_task(self._wake_display_task(cid))
@@ -261,6 +751,9 @@ class _InprocHookDispatcher:
 
         if "voice-event.py" in joined:
             kind = command[-1]
+            if kind == "connected":
+                self.on_server_connected()
+                return
             text = ""
             if command_input is not None:
                 if hasattr(command_input, "event"):
@@ -329,20 +822,82 @@ class _InprocHookDispatcher:
         await self.orig_runner(command, command_input)
 
 
-def _install_inproc_hooks(logger: logging.Logger) -> bool:
-    if os.environ.get("WYOMING_INPROC_HOOKS", "1") == "0":
-        return False
+def _install_inproc_hooks(logger: logging.Logger) -> tuple[bool, bool]:
+    inproc_hooks = os.environ.get("WYOMING_INPROC_HOOKS", "1") != "0"
+    inproc_snd = os.environ.get("WYOMING_INPROC_SND", "1") != "0"
+    if not inproc_hooks and not inproc_snd:
+        return False, False
     try:
         import wyoming_satellite.utils.misc as _misc
         import wyoming_satellite.satellite as _sat
     except ImportError:
-        return False
+        return False, False
 
-    orig = _misc.run_event_command
-    dispatcher = _InprocHookDispatcher(logger, orig)
-    _misc.run_event_command = dispatcher.dispatch  # type: ignore[assignment]
-    _sat.run_event_command = dispatcher.dispatch  # type: ignore[assignment]
-    return True
+    orig_runner = _misc.run_event_command
+    dispatcher = _InprocHookDispatcher(logger, orig_runner)
+
+    if inproc_hooks:
+        _misc.run_event_command = dispatcher.dispatch  # type: ignore[assignment]
+        _sat.run_event_command = dispatcher.dispatch  # type: ignore[assignment]
+
+        # Cancel the disconnect grace timer immediately whenever HA reconnects or sends events.
+        orig_trigger_connected = _sat.SatelliteBase.trigger_server_connected
+        orig_event_from_server = _sat.SatelliteBase.event_from_server
+
+        async def _wrapped_connected(self_sat: Any) -> None:
+            dispatcher.on_server_connected()
+            await orig_trigger_connected(self_sat)
+
+        async def _wrapped_event_from_server(self_sat: Any, event: Any) -> None:
+            dispatcher.on_server_connected()
+            await orig_event_from_server(self_sat, event)
+
+        _sat.SatelliteBase.trigger_server_connected = _wrapped_connected  # type: ignore[method-assign]
+        _sat.SatelliteBase.event_from_server = _wrapped_event_from_server  # type: ignore[method-assign]
+
+    installed_snd = False
+    if inproc_snd:
+        orig_snd_cls = _sat.SndProcessAsyncClient
+
+        def _snd_client_factory(
+            rate: int,
+            width: int,
+            channels: int,
+            program: str,
+            program_args: list[str],
+        ) -> Any:
+            if program.endswith("snd-command-wrapper.sh"):
+                return _InprocSndClient(
+                    rate,
+                    width,
+                    channels,
+                    program,
+                    program_args,
+                    logger=logger,
+                    get_client=dispatcher._get_client,
+                    get_corr_id=dispatcher._get_corr_id,
+                )
+            return orig_snd_cls(rate, width, channels, program, program_args)
+
+        _sat.SndProcessAsyncClient = _snd_client_factory  # type: ignore[assignment]
+        installed_snd = True
+
+    return inproc_hooks, installed_snd
+
+
+def _write_pid_file() -> None:
+    uid = os.getuid() if hasattr(os, "getuid") else 10000
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}"))
+    pid_path = rt / "wyoming-satellite.pid"
+    with contextlib.suppress(OSError):
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text(f"{os.getpid()}\n", encoding="ascii")
+
+    def _cleanup() -> None:
+        with contextlib.suppress(OSError):
+            pid_path.unlink(missing_ok=True)
+
+    atexit.register(_cleanup)
 
 
 def main() -> None:
@@ -365,10 +920,20 @@ def main() -> None:
                 },
             )
 
+        def _abort_playback(_signum: int, _frame: object) -> None:
+            for client in list(_InprocSndClient._active_clients):
+                client.abort_from_signal()
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                loop.call_soon_threadsafe(_InprocSndClient.abort_all_active)
+
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, _abort_playback)
         if hasattr(signal, "SIGUSR2"):
             signal.signal(signal.SIGUSR2, _toggle_debug)
 
-    inproc_hooks = _install_inproc_hooks(logger)
+    _write_pid_file()
+    inproc_hooks, inproc_snd = _install_inproc_hooks(logger)
     logger.info(
         "starting wyoming-satellite",
         extra={
@@ -377,6 +942,7 @@ def main() -> None:
                 "level": logging.getLevelName(level),
                 "debug_flag": debug_flag,
                 "inproc_hooks": inproc_hooks,
+                "inproc_snd": inproc_snd,
             },
         },
     )

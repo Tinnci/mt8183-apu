@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -202,7 +203,47 @@ def query_recent_logs(
     return results
 
 
+def query_faults(
+    *,
+    path: Optional[Path] = None,
+    unit: Optional[str] = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Read bounded crash snapshots from faults.jsonl."""
+    fault_path = path or (Path.home() / ".local" / "state" / "kukui-display" / "faults.jsonl")
+    if not fault_path.is_file():
+        return []
+    bounded = max(1, min(int(limit), 100))
+    rows: list[dict[str, Any]] = []
+    for raw in reversed(fault_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if unit and str(obj.get("unit") or "") != unit:
+            continue
+        rows.append(obj)
+        if len(rows) >= bounded:
+            break
+    rows.reverse()
+    return rows
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    if argv and argv[0] == "faults":
+        p = argparse.ArgumentParser(prog="kukui-logctl faults", description="Inspect captured eMMC crash snapshots.")
+        p.add_argument("--unit", default="", help="Filter by unit name (e.g. wyoming-satellite.service)")
+        p.add_argument("--limit", type=int, default=20)
+        p.add_argument("--path", default="", help="Override faults.jsonl path")
+        p.add_argument("--json", action="store_true", help="Emit JSON output")
+        ns = p.parse_args(argv[1:])
+        ns._subcommand = "faults"
+        return ns
     p = argparse.ArgumentParser(description="Inspect unified Kukui RAM journald logs.")
     p.add_argument("--svc", default="", help=f"Filter by service alias ({', '.join(sorted(SERVICE_MATCHERS))})")
     p.add_argument("--prio", type=int, default=6, help="Max syslog priority 0=emerg..7=debug (default 6)")
@@ -210,11 +251,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--since", default="30 minutes ago")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true", help="Emit JSON output")
-    return p.parse_args(argv)
+    ns = p.parse_args(argv)
+    ns._subcommand = "logs"
+    return ns
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if getattr(args, "_subcommand", "logs") == "faults":
+        fault_path = Path(args.path) if args.path else None
+        rows = query_faults(path=fault_path, unit=args.unit or None, limit=args.limit)
+        if args.json:
+            print(json.dumps({"ok": True, "count": len(rows), "faults": rows}, ensure_ascii=False, indent=2))
+        else:
+            for f in rows:
+                print(
+                    f"{f.get('ts', '')} unit={f.get('unit', '')} scope={f.get('scope', '')} "
+                    f"lines={len(f.get('lines') or [])} cross_warnings={len(f.get('cross_warnings') or [])} "
+                    f"kernel_hints={len(f.get('kernel_hints') or [])}"
+                )
+        return 0
     rows = query_recent_logs(
         service=args.svc or None,
         max_priority=args.prio,
@@ -232,4 +288,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
