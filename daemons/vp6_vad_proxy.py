@@ -48,6 +48,13 @@ except Exception:
     MWW_CONFIG_PATH = Path("/opt/mtk-apu/models/alexa.json")
     MWW_FE_LIB_PATH = Path("/opt/mtk-apu/libmicro_frontend.so")
 
+try:
+    from structured_log import configure_logging
+except ImportError:  # pragma: no cover - standalone fallback
+    def configure_logging(service: str, level: int = logging.INFO, use_syslog_prefix=None) -> logging.Logger:
+        logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        return logging.getLogger(service)
+
 LOG = logging.getLogger("vp6-vad-proxy")
 
 # 16 selected DFT bin indices out of 256 samples @ 16 kHz (62.5 Hz / bin):
@@ -1096,10 +1103,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging("vp6-vad-proxy", level=logging.DEBUG if args.debug else logging.INFO)
     proxy = WyomingVADProxyServer(args)
     try:
         asyncio.run(proxy.serve())

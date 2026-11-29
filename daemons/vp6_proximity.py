@@ -45,6 +45,13 @@ from mtk_apu import (
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
 from vp6_tflite_runner import DEFAULT_MODEL_PATH, VP6PersonDetector
 
+try:
+    from structured_log import configure_logging
+except ImportError:  # pragma: no cover - standalone fallback
+    def configure_logging(service: str, level: int = logging.INFO, use_syslog_prefix=None) -> logging.Logger:
+        logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        return logging.getLogger(service)
+
 LOG = logging.getLogger("vp6-proximity")
 
 DEFAULT_VIDEO_DEV = "/dev/video1"
@@ -1630,10 +1637,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging("vp6-proximity", level=logging.DEBUG if args.debug else logging.INFO)
     run_daemon(args)
 
 

@@ -31,6 +31,13 @@ from dataclasses import asdict, dataclass
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
+import uuid
+
+try:
+    from structured_log import new_corr_id
+except ImportError:  # pragma: no cover - standalone fallback
+    def new_corr_id() -> str:
+        return uuid.uuid4().hex[:8]
 
 LOG = logging.getLogger("display_arbiter")
 
@@ -134,13 +141,69 @@ class DisplayArbiter:
         self.last_rejected: Optional[dict[str, Any]] = None
         self.history: deque[dict[str, Any]] = deque(maxlen=32)
 
-    def _record_reject(self, source_name: str, target: str, reason: str, now: float) -> ArbiterDecision:
+    def _record_transition(
+        self,
+        prev: str,
+        new: str,
+        tier: ControlTier,
+        reason: str,
+        corr_id: str,
+        now: float,
+    ) -> None:
+        self.last_transition_ts = now
+        self.history.append({
+            "prev": prev,
+            "new": new,
+            "source": tier.name,
+            "reason": reason,
+            "corr_id": corr_id,
+            "ts": round(now, 3),
+        })
+        LOG.info(
+            "display %s -> %s via %s (%s)",
+            prev,
+            new,
+            tier.name,
+            reason,
+            extra={
+                "event": "arbiter_transition",
+                "corr_id": corr_id,
+                "fields": {
+                    "prev": prev,
+                    "new": new,
+                    "source": tier.name,
+                    "tier": int(tier),
+                    "reason": reason,
+                },
+            },
+        )
+
+    def _record_reject(
+        self,
+        source_name: str,
+        target: str,
+        reason: str,
+        now: float,
+        corr_id: str = "",
+    ) -> ArbiterDecision:
         self.last_rejected = {
             "source": source_name,
             "target": target,
             "reason": reason,
+            "corr_id": corr_id or new_corr_id(),
             "ts": round(now, 3),
         }
+        LOG.debug(
+            "rejected %s -> %s (%s)",
+            source_name,
+            target,
+            reason,
+            extra={
+                "event": "arbiter_reject",
+                "corr_id": self.last_rejected["corr_id"],
+                "fields": {"source": source_name, "target": target, "reason": reason},
+            },
+        )
         return ArbiterDecision(
             accepted=False,
             changed=False,
@@ -185,6 +248,7 @@ class DisplayArbiter:
         now: float | None = None,
     ) -> ArbiterDecision:
         t = time.monotonic() if now is None else float(now)
+        corr_id = new_corr_id()
         tier = resolve_tier(source)
         target = str(target_state).strip().upper()
         if target not in VALID_STATES:
@@ -210,14 +274,7 @@ class DisplayArbiter:
             self.vp6_woke = False
             self.last_reason = reason or "physical_input"
             if prev != self.state:
-                self.last_transition_ts = t
-                self.history.append({
-                    "prev": prev,
-                    "new": self.state,
-                    "source": tier.name,
-                    "reason": self.last_reason,
-                    "ts": round(t, 3),
-                })
+                self._record_transition(prev, self.state, tier, self.last_reason, corr_id, t)
             return ArbiterDecision(
                 accepted=True,
                 changed=(prev != self.state),
@@ -237,12 +294,13 @@ class DisplayArbiter:
                     target,
                     f"blocked_by_{self.owner_source}_lease({max(0.0, self.hold_until - t):.1f}s)",
                     t,
+                    corr_id,
                 )
 
         # Rule 3: Probabilistic VP6 inference constraints
         if tier == ControlTier.VP6_INFERENCE:
             if target == "OFF":
-                return self._record_reject(tier.name, target, "vp6_cannot_power_off", t)
+                return self._record_reject(tier.name, target, "vp6_cannot_power_off", t, corr_id)
             if target in ("ACTIVE", "STANDBY"):
                 if target == "ACTIVE":
                     ok_conf = confidence >= 0.74 or (tta_passes >= 2 and confidence >= 0.68)
@@ -252,11 +310,12 @@ class DisplayArbiter:
                             target,
                             f"vp6_low_confidence({confidence:.2f},tta={tta_passes})",
                             t,
+                            corr_id,
                         )
                 elif target == "STANDBY":
                     if self.state == "ACTIVE":
                         if not self.vp6_woke:
-                            return self._record_reject(tier.name, target, "vp6_cannot_lock_non_vp6_active", t)
+                            return self._record_reject(tier.name, target, "vp6_cannot_lock_non_vp6_active", t, corr_id)
                     else:
                         if confidence < 0.72 and tta_passes < 2:
                             return self._record_reject(
@@ -264,6 +323,7 @@ class DisplayArbiter:
                                 target,
                                 f"vp6_low_confidence({confidence:.2f},tta={tta_passes})",
                                 t,
+                                corr_id,
                             )
 
         # Rule 6: IDLE_TIMEOUT respects recently confirmed VP6 presence (STANDBY instead of OFF)
@@ -291,14 +351,7 @@ class DisplayArbiter:
 
         self.last_reason = effective_reason
         if prev != self.state:
-            self.last_transition_ts = t
-            self.history.append({
-                "prev": prev,
-                "new": self.state,
-                "source": tier.name,
-                "reason": self.last_reason,
-                "ts": round(t, 3),
-            })
+            self._record_transition(prev, self.state, tier, self.last_reason, corr_id, t)
 
         return ArbiterDecision(
             accepted=True,
