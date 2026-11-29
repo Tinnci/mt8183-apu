@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 from typing import Optional
+import urllib.error
+import urllib.request
 
 try:
     import dbus  # type: ignore[import-not-found]
@@ -714,14 +716,70 @@ class VP6SpatialDepthRunner:
 
 
 class DisplayStandbyBridge:
-    """Interfaces with ha-shell's org.gnome.ScreenSaver session D-Bus object."""
+    """Routes VP6 display transitions through kukui-display-agent's 5-tier arbiter with D-Bus fallback."""
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, agent_url: str = "") -> None:
         self.enabled = enabled
+        self.agent_url = agent_url.rstrip("/")
         self.woke_by_proximity = False
         self._iface = None
         self._cached_active: Optional[bool] = None
         self._cached_active_ts: float = 0.0
+        self._last_far_report_ts: float = 0.0
+
+    def _post_arbiter(
+        self,
+        state: str,
+        *,
+        confidence: float,
+        tta_passes: int,
+        reason: str,
+        vp6_meta: Optional[dict[str, object]] = None,
+    ) -> Optional[dict[str, object]]:
+        if not self.agent_url:
+            return None
+        payload = json.dumps(
+            {
+                "source": "VP6_INFERENCE",
+                "state": state,
+                "confidence": round(float(confidence), 4),
+                "tta_passes": int(tta_passes),
+                "reason": reason,
+                "vp6_meta": vp6_meta or {},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.agent_url}/display/state",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            return None
+
+    def report_far_presence(
+        self,
+        *,
+        confidence: float,
+        tta_passes: int,
+        vp6_meta: Optional[dict[str, object]] = None,
+    ) -> None:
+        if not self.enabled or not self.agent_url:
+            return
+        now = time.monotonic()
+        if (now - self._last_far_report_ts) < 10.0:
+            return
+        self._last_far_report_ts = now
+        self._post_arbiter(
+            "STANDBY",
+            confidence=confidence,
+            tta_passes=tta_passes,
+            reason="vp6_far_presence",
+            vp6_meta=vp6_meta,
+        )
 
     def _get_dbus_iface(self):
         if dbus is None:
@@ -810,12 +868,38 @@ class DisplayStandbyBridge:
         )
         return res is not None
 
-    def wake_from_standby(self) -> bool:
+    def wake_from_standby(
+        self,
+        *,
+        confidence: float = 1.0,
+        tta_passes: int = 1,
+        vp6_meta: Optional[dict[str, object]] = None,
+    ) -> bool:
         if not self.enabled:
             return False
         now = time.monotonic()
         if self.woke_by_proximity and self._cached_active is False and (now - self._cached_active_ts) < 12.0:
             return False
+        if self.agent_url:
+            resp = self._post_arbiter(
+                "ACTIVE",
+                confidence=confidence,
+                tta_passes=tta_passes,
+                reason="vp6_near_wake",
+                vp6_meta=vp6_meta,
+            )
+            if isinstance(resp, dict) and isinstance(resp.get("decision"), dict):
+                dec = resp["decision"]
+                accepted = bool(dec.get("accepted"))
+                changed = bool(dec.get("changed"))
+                if accepted:
+                    self._cached_active = False
+                    self._cached_active_ts = time.monotonic()
+                    if changed:
+                        self.woke_by_proximity = True
+                        LOG.info("Arbiter woke display via VP6 (conf=%.2f tta=%d)", confidence, tta_passes)
+                        return True
+                return False
         active = (
             self._cached_active
             if (self._cached_active is not None and (now - self._cached_active_ts) < 12.0)
@@ -829,9 +913,35 @@ class DisplayStandbyBridge:
             return True
         return False
 
-    def enter_standby_if_woke(self) -> bool:
+    def enter_standby_if_woke(
+        self,
+        *,
+        confidence: float = 0.0,
+        tta_passes: int = 1,
+        vp6_meta: Optional[dict[str, object]] = None,
+    ) -> bool:
         if not self.woke_by_proximity:
             return False
+        if self.agent_url:
+            resp = self._post_arbiter(
+                "STANDBY",
+                confidence=confidence,
+                tta_passes=tta_passes,
+                reason="vp6_room_empty",
+                vp6_meta=vp6_meta,
+            )
+            if isinstance(resp, dict) and isinstance(resp.get("decision"), dict):
+                dec = resp["decision"]
+                if dec.get("accepted"):
+                    self._cached_active = True
+                    self._cached_active_ts = time.monotonic()
+                    self.woke_by_proximity = False
+                    if dec.get("changed"):
+                        LOG.info("Arbiter returned display to STANDBY after room emptied")
+                    return True
+                # Rejected (e.g., user physically woke in the meantime) -> clear vp6_woke flag cleanly
+                self.woke_by_proximity = False
+                return False
         if self.is_standby_active() is False:
             if self._set_active(True, nonblocking=True):
                 self._cached_active = True
@@ -922,7 +1032,7 @@ def run_daemon(args: argparse.Namespace) -> None:
         on_connect=_on_mqtt_connect,
     )
     mqtt.ensure_connected()
-    display = DisplayStandbyBridge(enabled=not args.no_display_control)
+    display = DisplayStandbyBridge(enabled=not args.no_display_control, agent_url=args.agent_url)
     als_path = _find_als_path()
 
     det: Optional[VP6PersonDetector] = None
@@ -1313,11 +1423,27 @@ def run_daemon(args: argparse.Namespace) -> None:
                 if empty_since is None:
                     empty_since = now
 
+            vp6_meta = {
+                "zone": stable_state,
+                "spatial_zone": last_spatial["zone"] if last_spatial else None,
+                "depth_m": round(float(last_spatial["depth_m"]), 2) if (last_spatial and last_spatial["zone"] != "empty") else None,
+            }
             if near_streak >= 2:
                 stable_state = "near"
-                display.wake_from_standby()
+                vp6_meta["zone"] = "near"
+                display.wake_from_standby(
+                    confidence=smooth_prob,
+                    tta_passes=int(res["tta_passes"]),
+                    vp6_meta=vp6_meta,
+                )
             elif far_streak >= 2:
                 stable_state = "far"
+                vp6_meta["zone"] = "far"
+                display.report_far_presence(
+                    confidence=smooth_prob,
+                    tta_passes=int(res["tta_passes"]),
+                    vp6_meta=vp6_meta,
+                )
                 display.refresh_standby_cache(max_age_s=5.0)
             elif empty_since is not None and (now - empty_since) >= 2.0:
                 stable_state = "empty"
@@ -1338,7 +1464,11 @@ def run_daemon(args: argparse.Namespace) -> None:
                 bg_ref_gray96 = update_bg_ref_gray96(bg_ref_gray96, gray96)
 
             if empty_since is not None and (now - empty_since) >= args.standby_hold_s:
-                display.enter_standby_if_woke()
+                display.enter_standby_if_woke(
+                    confidence=smooth_prob,
+                    tta_passes=int(res["tta_passes"]),
+                    vp6_meta={"zone": stable_state},
+                )
 
             if last_present_ts > 0.0 and (now - last_present_ts) <= args.occupancy_hold_s:
                 presence_on = True
@@ -1462,14 +1592,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default=str(DEFAULT_MODEL_PATH))
     p.add_argument("--spatial-model", default="")
     p.add_argument("--no-spatial", action="store_true")
-    p.add_argument("--spatial-heartbeat-s", type=float, default=10.0)
+    p.add_argument("--spatial-heartbeat-s", type=float, default=5.0)
     p.add_argument("--static-bg-mad", type=float, default=5.5)
     p.add_argument("--core", type=int, default=1)
     p.add_argument("--far-threshold", type=float, default=0.52)
     p.add_argument("--near-threshold", type=float, default=0.78)
-    p.add_argument("--active-interval", type=float, default=1.0)
-    p.add_argument("--idle-interval", type=float, default=1.5)
-    p.add_argument("--motion-poll-interval", type=float, default=0.25)
+    p.add_argument("--active-interval", type=float, default=0.5)
+    p.add_argument("--idle-interval", type=float, default=1.0)
+    p.add_argument("--motion-poll-interval", type=float, default=0.20)
     p.add_argument("--idle-heartbeat-interval", type=float, default=3.0)
     p.add_argument("--motion-gate", type=float, default=3.0)
     p.add_argument("--fast-wake-threshold", type=float, default=0.92)
@@ -1491,6 +1621,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-clahe", action="store_true")
     p.add_argument("--no-gamma-lsc", action="store_true")
     p.add_argument("--no-display-control", action="store_true")
+    p.add_argument("--agent-url", default="http://127.0.0.1:10710")
     p.add_argument("--mqtt-host", default="127.0.0.1")
     p.add_argument("--mqtt-port", type=int, default=1883)
     p.add_argument("--debug", action="store_true")
