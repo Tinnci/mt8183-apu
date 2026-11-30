@@ -75,10 +75,89 @@ def test_trace_assembly_anomalies_and_analysis() -> None:
         replay_row = json.loads(replay_out.read_text(encoding="utf-8").strip())
         assert replay_row["corr_id"] == "aaaa1111"
 
+        assert exp.forget_last() is True
+        after = exp.snapshot(include_text=True)
+        assert after["count"] == 1
+        assert after["traces"][0]["corr_id"] == "aaaa1111"
+        lines = (Path(tmp) / "eval-traces.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert exp.forget_last() is True
+        assert exp.forget_last() is False
+
+
+def test_dedup_trailing_terminal_and_jsonl_compaction() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        exp = EvalTraceExporter(runtime_dir=Path(tmp), enabled=True, mode="all", max_entries=10, slow_e2e_ms=5000)
+        t0 = 1_700_000_000_000
+        exp.record_event({"source": "satellite", "phase": "listening", "corr_id": "c1"}, {"phase": "listening", "source": "satellite", "corr_id": "c1"}, ts_ms=t0)
+        exp.record_event({"source": "snd-command", "phase": "playback_started", "playback_id": "pb1", "corr_id": "c1"}, {"phase": "speaking", "source": "snd-command", "playback_id": "pb1", "corr_id": "c1"}, ts_ms=t0 + 100)
+        rec = exp.record_event({"source": "snd-command", "phase": "playback_finished", "playback_id": "pb1", "corr_id": "c1"}, {"phase": "playback_finished", "source": "snd-command", "playback_id": "pb1", "corr_id": "c1"}, ts_ms=t0 + 400)
+        assert rec is not None
+        # Duplicate trailing playback_finished from satellite 40ms later & trailing interrupted with same playback_id
+        dup1 = exp.record_event({"source": "satellite", "phase": "playback_finished", "corr_id": "c1"}, {"phase": "playback_finished", "source": "satellite", "corr_id": "c1"}, ts_ms=t0 + 440)
+        dup2 = exp.record_event({"source": "display", "phase": "interrupted", "playback_id": "pb1", "corr_id": ""}, {"phase": "interrupted", "source": "display", "playback_id": "pb1", "corr_id": ""}, ts_ms=t0 + 500)
+        assert dup1 is None
+        assert dup2 is None
+        assert exp.snapshot()["count"] == 1
+        assert "satellite" in exp.snapshot()["traces"][0]["sources"]
+
+        # Append 24 more turns (max_entries=10, compact threshold = 20) -> file stays bounded
+        for idx in range(2, 26):
+            tx = t0 + idx * 20_000
+            exp.record_event({"source": "satellite", "phase": "listening", "corr_id": f"c{idx}"}, {"phase": "listening", "source": "satellite", "corr_id": f"c{idx}"}, ts_ms=tx)
+            exp.record_event({"source": "satellite", "phase": "playback_finished", "corr_id": f"c{idx}"}, {"phase": "playback_finished", "source": "satellite", "corr_id": f"c{idx}"}, ts_ms=tx + 200)
+
+        lines = (Path(tmp) / "eval-traces.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= 20
+
+        # Reload into fresh exporter -> compacts to <= max_entries and restores last trace
+        reloaded = EvalTraceExporter(runtime_dir=Path(tmp), enabled=True, mode="all", max_entries=10, slow_e2e_ms=5000)
+        assert reloaded.snapshot()["count"] == 10
+        assert reloaded.snapshot()["traces"][-1]["corr_id"] == "c25"
+        assert len((Path(tmp) / "eval-traces.jsonl").read_text(encoding="utf-8").splitlines()) == 10
+
+        # Status placeholders do not overwrite transcript & wake_detector_ready_ignored is not in dropped_events
+        exp2 = EvalTraceExporter(runtime_dir=Path(tmp), enabled=True, mode="all", max_entries=10, slow_e2e_ms=5000)
+        exp2.record_event({"source": "satellite", "phase": "listening", "corr_id": "c_ph"}, {"phase": "listening", "source": "satellite", "corr_id": "c_ph"}, ts_ms=t0 + 600_000)
+        exp2.record_event({"source": "doubao_asr", "phase": "stt", "transcript": "客厅开灯", "corr_id": "c_ph"}, {"phase": "stt", "transcript": "客厅开灯", "corr_id": "c_ph"}, ts_ms=t0 + 600_100)
+        exp2.record_event({"source": "satellite", "phase": "thinking", "transcript": "正在处理", "corr_id": "c_ph"}, {"phase": "thinking", "transcript": "正在处理", "corr_id": "c_ph"}, ts_ms=t0 + 600_200)
+        exp2.record_event({"source": "satellite", "phase": "wake_detector_ready"}, {"phase": "thinking"}, ts_ms=t0 + 600_250, dropped=True, drop_reason="wake_detector_ready_ignored")
+        fin = exp2.record_event({"source": "satellite", "phase": "playback_finished", "corr_id": "c_ph"}, {"phase": "playback_finished", "corr_id": "c_ph"}, ts_ms=t0 + 600_500)
+        assert fin is not None
+        assert fin["transcript"] == "客厅开灯"
+        assert fin["dropped_events"] == []
+
+        # Distinct healthy follow-up within 15s is NOT retry_15s, while complaint follow-up IS retry_15s and response_latency_ms triggers slow_response
+        exp3 = EvalTraceExporter(runtime_dir=Path(tmp), enabled=True, mode="all", max_entries=10, slow_e2e_ms=15000, slow_response_ms=2500)
+        t2 = t0 + 800_000
+        exp3.record_event({"source": "satellite", "phase": "listening", "corr_id": "q1"}, {"phase": "listening", "corr_id": "q1"}, ts_ms=t2)
+        exp3.record_event({"source": "satellite", "phase": "thinking", "transcript": "查看待办清单", "corr_id": "q1"}, {"phase": "thinking", "transcript": "查看待办清单", "corr_id": "q1"}, ts_ms=t2 + 3000)
+        exp3.record_event({"source": "satellite", "phase": "speaking", "corr_id": "q1"}, {"phase": "speaking", "corr_id": "q1"}, ts_ms=t2 + 3100)
+        exp3.record_event({"source": "snd-command", "phase": "playback_started", "playback_id": "p1", "corr_id": "q1"}, {"phase": "speaking", "playback_id": "p1", "corr_id": "q1"}, ts_ms=t2 + 4000)
+        r_a = exp3.record_event({"source": "snd-command", "phase": "playback_finished", "playback_id": "p1", "corr_id": "q1"}, {"phase": "playback_finished", "playback_id": "p1", "corr_id": "q1"}, ts_ms=t2 + 7500)
+        assert r_a is not None
+        assert r_a["timings_ms"]["response_latency_ms"] == 1000
+        assert "slow_response" not in r_a["anomalies"]
+
+        exp3.record_event({"source": "satellite", "phase": "listening", "corr_id": "q2"}, {"phase": "listening", "corr_id": "q2"}, ts_ms=t2 + 10_000)
+        exp3.record_event({"source": "satellite", "phase": "thinking", "transcript": "开始3分钟倒计时", "corr_id": "q2"}, {"phase": "thinking", "transcript": "开始3分钟倒计时", "corr_id": "q2"}, ts_ms=t2 + 11_000)
+        r_b = exp3.record_event({"source": "satellite", "phase": "playback_finished", "corr_id": "q2"}, {"phase": "playback_finished", "corr_id": "q2"}, ts_ms=t2 + 12_000)
+        assert r_b is not None and "retry_15s" not in r_b["anomalies"]
+
+        exp3.record_event({"source": "satellite", "phase": "listening", "corr_id": "q3"}, {"phase": "listening", "corr_id": "q3"}, ts_ms=t2 + 15_000)
+        exp3.record_event({"source": "satellite", "phase": "thinking", "transcript": "我不是叫你新建待办吗", "corr_id": "q3"}, {"phase": "thinking", "transcript": "我不是叫你新建待办吗", "corr_id": "q3"}, ts_ms=t2 + 16_000)
+        exp3.record_event({"source": "satellite", "phase": "speaking", "corr_id": "q3"}, {"phase": "speaking", "corr_id": "q3"}, ts_ms=t2 + 18_800)
+        exp3.record_event({"source": "snd-command", "phase": "playback_started", "playback_id": "p3", "corr_id": "q3"}, {"phase": "speaking", "playback_id": "p3", "corr_id": "q3"}, ts_ms=t2 + 19_000)
+        r_c = exp3.record_event({"source": "snd-command", "phase": "playback_finished", "playback_id": "p3", "corr_id": "q3"}, {"phase": "playback_finished", "playback_id": "p3", "corr_id": "q3"}, ts_ms=t2 + 21_000)
+        assert r_c is not None
+        assert "retry_15s" in r_c["anomalies"]
+        assert "slow_response" in r_c["anomalies"]
+
 
 def main() -> None:
     test_pii_redaction()
     test_trace_assembly_anomalies_and_analysis()
+    test_dedup_trailing_terminal_and_jsonl_compaction()
     print("ALL EVAL TRACE EXPORTER TESTS PASSED!")
 
 

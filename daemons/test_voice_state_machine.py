@@ -93,6 +93,20 @@ def test_transitions_drops_and_transcript_propagation() -> None:
     assert late["phase"] == "thinking"
     assert sm.voice_events[-1]["drop_reason"] == "doubao_asr_late"
 
+    # Status placeholder ("正在处理") must not clobber real live transcript
+    sm.set_voice_event({"source": "satellite", "phase": "listening", "corr_id": "turn02"})
+    sm.set_voice_event({"source": "doubao_asr", "phase": "stt", "transcript": "今天天气怎么样", "is_final": True})
+    ev_ph = sm.set_voice_event({"source": "satellite", "phase": "thinking", "transcript": "正在处理"})
+    assert ev_ph["transcript"] == "今天天气怎么样"
+    assert sm.last_live_transcript == "今天天气怎么样"
+
+    # doubao_asr internal UUID corr_id must be pinned to active satellite corr_id and not downgrade stt -> listening
+    sm.set_voice_event({"source": "satellite", "phase": "listening", "corr_id": "sat_turn_9"})
+    sm.set_voice_event({"source": "satellite", "phase": "stt", "corr_id": "sat_turn_9"})
+    ev_asr = sm.set_voice_event({"source": "doubao_asr", "phase": "listening", "corr_id": "asr_uuid_1", "transcript": "打开玄关灯"})
+    assert ev_asr["corr_id"] == "sat_turn_9"
+    assert ev_asr["phase"] == "stt"
+
     # Playback ID mismatch dropped
     sm.set_voice_event({"source": "snd-command", "phase": "playback_started", "playback_id": "200", "response": "好的"})
     mismatch = sm.set_voice_event({"source": "snd-command", "phase": "playback_finished", "playback_id": "999"})

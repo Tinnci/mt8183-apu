@@ -32,6 +32,26 @@ except ImportError:  # pragma: no cover - flat deployment on target
 ASR_METRICS_STALE_PHASES = {"starting", "connect", "streaming", "send_audio"}
 DEFAULT_ASR_METRICS_STALE_SECONDS = 30.0
 SEMANTIC_TRANSCRIPT_PHASES = {"stt", "thinking", "searching", "executing", "clarifying", "confirming"}
+_STATUS_PLACEHOLDER_TEXTS = frozenset(
+    {
+        "正在处理",
+        "正在处理…",
+        "正在听",
+        "正在听…",
+        "处理中",
+        "处理中…",
+        "正在思考",
+        "正在思考…",
+        "正在聆听",
+        "正在聆听…",
+        "聆听中",
+        "聆听中…",
+        "思考中",
+        "思考中…",
+        "说话中",
+        "说话中…",
+    }
+)
 LATE_ASR_BLOCKING_PHASES = {
     "thinking",
     "searching",
@@ -263,19 +283,18 @@ class VoiceStateMachine:
                     extra_fields={"emitted_ns": str(payload.get("emitted_ns") or "")},
                 )
 
-        if phase in {"listening", "idle", "no_input", "error"}:
+        if source == "doubao_asr":
+            if voice_event_is_active(current) and current.get("corr_id"):
+                payload = {**payload, "corr_id": current["corr_id"]}
+            if current.get("phase") == "stt" and phase == "listening":
+                phase = "stt"
+                payload = {**payload, "phase": "stt"}
+            live_text = clamp_text(payload.get("transcript") or payload.get("summary"), 120)
+            if live_text and live_text not in _STATUS_PLACEHOLDER_TEXTS:
+                self.last_live_transcript = live_text
+        elif phase in {"listening", "idle", "no_input", "error"}:
             self.last_live_transcript = ""
             self.last_response_text = ""
-        elif source == "doubao_asr":
-            if (
-                not payload.get("corr_id")
-                and voice_event_is_active(current)
-                and current.get("corr_id")
-            ):
-                payload = {**payload, "corr_id": current["corr_id"]}
-            live_text = clamp_text(payload.get("transcript") or payload.get("summary"), 120)
-            if live_text:
-                self.last_live_transcript = live_text
         elif phase in SEMANTIC_TRANSCRIPT_PHASES:
             if (
                 not payload.get("corr_id")
@@ -284,8 +303,10 @@ class VoiceStateMachine:
             ):
                 payload = {**payload, "corr_id": current["corr_id"]}
             final_text = clamp_text(payload.get("transcript") or payload.get("summary"), 120)
-            if final_text:
+            if final_text and final_text not in _STATUS_PLACEHOLDER_TEXTS:
                 self.last_live_transcript = final_text
+            elif str(payload.get("transcript") or "").strip() in _STATUS_PLACEHOLDER_TEXTS and self.last_live_transcript:
+                payload = {**payload, "transcript": self.last_live_transcript}
             live = self.last_live_transcript
             if live:
                 if not payload.get("summary"):

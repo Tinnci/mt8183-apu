@@ -152,7 +152,7 @@ class _CaptureAudioMonitor:
             os.environ.get("KUKUI_PREROLL_MS", "250") if preroll_ms is None else preroll_ms
         )
         self.no_speech_timeout_s = float(
-            os.environ.get("KUKUI_NO_SPEECH_TIMEOUT_S", "3.5")
+            os.environ.get("KUKUI_NO_SPEECH_TIMEOUT_S", "5.0")
             if no_speech_timeout_s is None
             else no_speech_timeout_s
         )

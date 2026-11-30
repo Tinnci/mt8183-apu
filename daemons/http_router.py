@@ -132,11 +132,13 @@ class KukuiHttpRouter:
                     "/api/v1/events/stream",
                     "/api/v1/eval/traces",
                     "/api/v1/faults",
+                    "/api/v1/ui/card",
                 ],
                 "POST": [
                     "/api/v1/logs/level",
                     "/api/v1/display/power-key",
                     "/api/v1/eval/traces/config",
+                    "/api/v1/eval/traces/forget-last",
                     "/api/v1/dashboard/action",
                     "/api/v1/display/state",
                     "/api/v1/display/wake",
@@ -160,6 +162,10 @@ class KukuiHttpRouter:
                     "/api/v1/voice/audio/night/toggle",
                     "/api/v1/voice/audio/volume/down",
                     "/api/v1/voice/audio/volume/up",
+                    "/api/v1/ui/card",
+                    "/api/v1/ui/card/dismiss",
+                    "/api/v1/ui/card/action",
+                    "/api/v1/ui/home",
                 ],
             },
             "voice_event_fields": [
@@ -256,6 +262,10 @@ class KukuiHttpRouter:
             except ValueError:
                 limit = 50
             return 200, agent.eval_traces.snapshot(include_text=include_text, limit=limit)
+        if path == "/ui/card":
+            get_card = getattr(agent, "get_ui_card", None)
+            card = get_card() if callable(get_card) else None
+            return 200, {"ok": True, "card": card}
         if path == "/faults":
             qs = parse_qs(parsed_uri.query)
             unit = (qs.get("unit") or [""])[0] or None
@@ -320,6 +330,53 @@ class KukuiHttpRouter:
                 return 200, {"ok": True, "config": cfg}, corr_id
             except ValueError as err:
                 return *self.api_error(400, "invalid_eval_config", str(err)), corr_id
+
+        if path == "/eval/traces/forget-last":
+            forget_fn = getattr(agent.eval_traces, "forget_last", None)
+            removed = bool(forget_fn()) if callable(forget_fn) else False
+            return 200, {"ok": True, "removed": removed}, corr_id
+
+        if path == "/ui/card":
+            set_fn = getattr(agent, "set_ui_card", None)
+            if not callable(set_fn):
+                return *self.api_error(501, "ui_card_unsupported", "ui card unsupported"), corr_id
+            code, body = await set_fn(payload)
+            return code, body, corr_id
+
+        if path == "/ui/card/dismiss":
+            dismiss_fn = getattr(agent, "dismiss_ui_card", None)
+            if not callable(dismiss_fn):
+                return *self.api_error(501, "ui_card_unsupported", "ui card unsupported"), corr_id
+            code, body = await dismiss_fn()
+            return code, body, corr_id
+
+        if path == "/ui/home":
+            dismiss_fn = getattr(agent, "dismiss_ui_card", None)
+            if callable(dismiss_fn):
+                await dismiss_fn()
+            go_home_fn = getattr(agent, "go_home", None)
+            if callable(go_home_fn):
+                await go_home_fn()
+            else:
+                with contextlib.suppress(TimeoutError, OSError):
+                    proc = await asyncio.create_subprocess_exec(
+                        "gapplication",
+                        "action",
+                        "io.github.tinnci.HaShell",
+                        "show-overlay",
+                        "'none'",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            return 200, {"ok": True, "action": "home"}, corr_id
+
+        if path == "/ui/card/action":
+            act_fn = getattr(agent, "execute_ui_card_action", None)
+            if not callable(act_fn):
+                return *self.api_error(501, "ui_card_unsupported", "ui card unsupported"), corr_id
+            code, body = await act_fn(payload)
+            return code, body, corr_id
 
         if path == "/display/power-key":
             act = str(payload.get("action") or "single").strip().lower()

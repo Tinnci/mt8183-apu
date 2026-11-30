@@ -27,6 +27,15 @@ if "voice_activity" not in sys.modules:
 from http_router import KukuiHttpRouter  # noqa: E402
 
 
+class _FakeEvalTraces:
+    def __init__(self) -> None:
+        self.forgotten = 0
+
+    def forget_last(self) -> bool:
+        self.forgotten += 1
+        return self.forgotten == 1
+
+
 class _FakeAgent:
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = state_dir
@@ -38,6 +47,8 @@ class _FakeAgent:
         self.voice_events: deque[dict] = deque(maxlen=8)
         self.dashboard = None
         self.force_refresh = asyncio.Event()
+        self.eval_traces = _FakeEvalTraces()
+        self.ui_card: dict | None = None
 
     def _status_with_voice_event(self, status: dict) -> dict:
         return status
@@ -63,6 +74,22 @@ class _FakeAgent:
 
     async def play_voice_cue(self, payload: dict) -> tuple[int, dict]:
         return 200, {"ok": True, "cue": payload.get("cue")}
+
+    def get_ui_card(self) -> dict | None:
+        return dict(self.ui_card) if self.ui_card is not None else None
+
+    async def set_ui_card(self, payload: dict) -> tuple[int, dict]:
+        self.ui_card = {"card_id": payload.get("card_id", "card-1"), **payload}
+        return 200, {"ok": True, "card": dict(self.ui_card)}
+
+    async def dismiss_ui_card(self) -> tuple[int, dict]:
+        self.ui_card = None
+        return 200, {"ok": True, "dismissed": True}
+
+    async def execute_ui_card_action(self, payload: dict) -> tuple[int, dict]:
+        if not payload.get("type"):
+            return 400, {"ok": False, "error": "missing_action_type"}
+        return 200, {"ok": True, "action": payload}
 
 
 async def _send_raw_unix(sock_path: Path, req: str) -> tuple[int, dict]:
@@ -131,6 +158,80 @@ def test_http_router_unix_socket_and_faults() -> None:
                 )
                 assert code == 403
                 assert err["error_code"] == "browser_origin_forbidden"
+
+                # GenUI card & forget-last endpoints
+                assert "/api/v1/ui/card" in schema["endpoints"]["GET"]
+                assert "/api/v1/ui/card" in schema["endpoints"]["POST"]
+                assert "/api/v1/ui/card/dismiss" in schema["endpoints"]["POST"]
+                assert "/api/v1/ui/card/action" in schema["endpoints"]["POST"]
+                assert "/api/v1/eval/traces/forget-last" in schema["endpoints"]["POST"]
+
+                code, empty_card = await _send_raw_unix(
+                    sock,
+                    "GET /api/v1/ui/card HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                assert code == 200
+                assert empty_card["ok"] is True and empty_card["card"] is None
+
+                card_body = json.dumps({"title": "购物清单", "blocks": [], "ttl_s": 30})
+                code, pushed = await _send_raw_unix(
+                    sock,
+                    f"POST /api/v1/ui/card HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(card_body.encode())}\r\nConnection: close\r\n\r\n{card_body}",
+                )
+                assert code == 200
+                assert pushed["ok"] is True
+                assert pushed["card"]["title"] == "购物清单"
+
+                code, got_card = await _send_raw_unix(
+                    sock,
+                    "GET /api/v1/ui/card HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                assert code == 200
+                assert got_card["card"]["title"] == "购物清单"
+
+                act_body = json.dumps({"type": "prompt", "text": "刷新购物清单"})
+                code, act_res = await _send_raw_unix(
+                    sock,
+                    f"POST /api/v1/ui/card/action HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(act_body.encode())}\r\nConnection: close\r\n\r\n{act_body}",
+                )
+                assert code == 200
+                assert act_res["ok"] is True
+
+                code, dismissed = await _send_raw_unix(
+                    sock,
+                    "POST /api/v1/ui/card/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                assert code == 200
+                assert dismissed["dismissed"] is True
+
+                code, went_home = await _send_raw_unix(
+                    sock,
+                    "POST /api/v1/ui/home HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                assert code == 200
+                assert went_home["ok"] is True
+                assert went_home["action"] == "home"
+
+                code, cleared = await _send_raw_unix(
+                    sock,
+                    "GET /api/v1/ui/card HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                assert code == 200
+                assert cleared["card"] is None
+
+                code, scrubbed = await _send_raw_unix(
+                    sock,
+                    "POST /api/v1/eval/traces/forget-last HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                assert code == 200
+                assert scrubbed["ok"] is True and scrubbed["removed"] is True
+
+                code, scrubbed2 = await _send_raw_unix(
+                    sock,
+                    "POST /api/v1/eval/traces/forget-last HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                assert code == 200
+                assert scrubbed2["ok"] is True and scrubbed2["removed"] is False
 
     asyncio.run(_run())
 
