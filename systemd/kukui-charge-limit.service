@@ -1,12 +1,12 @@
 [Unit]
-Description=Set ChromeOS EC Battery Sustain Limit (60-75%)
+Description=Set ChromeOS EC Battery Voltage Cap (3960mV AC Bypass)
 After=local-fs.target systemd-udev-settle.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/kukui-charge-limit set 60 75
+ExecStart=/usr/local/sbin/kukui-charge-limit cv 3960
 
 [Install]
 WantedBy=multi-user.target

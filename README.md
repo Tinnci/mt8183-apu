@@ -55,11 +55,11 @@ Open-source bare-metal Xtensa LX7 Vision P6 (`MVPU6_0226`) firmware, Linux 6.18 
   - `vp6_tflite_runner.py`, `v4l2_cam.c`, & `vp6_proximity.py` — Persistent `V4L2Cam` (`/dev/video1` `ov02a10` **10-bit `MBRA` `RGGB`** + ARM64 NEON + highlight-excluded ALS-anchored AWB + sRGB/LSC/CLAHE + adaptive `VBLANK`/50–60 Hz anti-banding + upright `0°` / accelerometer auto-rotation), event-driven burst confirmation (`~463 ms`), `/run/user/10000/vp6-sensors.json` snapshot, optional `--spatial-model`, and `ha-shell` Far StandBy <-> Interactive Bento D-Bus control.
   - `earcon_engine.py` — Preloaded RAM WAV player & PID-targeted `< 15 ms` barge-in helper powering `kukui-display-agent` (`GET /voice/context`, `POST /voice/cue`, `POST /voice/action`).
   - `mqtt_lite.py` — Zero-dependency MQTT 3.1.1 client with LWT, keepalive, and reconnect callbacks.
-  - `ha_health.py` — Unified appliance health checker (`--json`, systemd system/user failed units, 5 Docker containers `RestartPolicy=always`, VP6 remoteproc + `iommu` fault check, TCP ports, EC charge limit `60%–75%`, `/boot` `ro` mount, HA HTTP `200`).
+  - `ha_health.py` — Unified appliance health checker (`--json`, systemd system/user failed units, 5 Docker containers `RestartPolicy=always`, VP6 remoteproc + `iommu` fault check, TCP ports, EC CV AC-bypass / sustain charge limit, `/boot` `ro` mount, HA HTTP `200`).
   - `test_daemons.py` & `Makefile` — Automated acceptance suite and shared-library build rules (`libv4l2_cam.so`, `libmicro_frontend.so`).
   - `models/` — `alexa.tflite`, `alexa.json`, `person_detect.tflite`, `person.bmp`, `no_person.bmp`, `vp6_multitask_rgb_model.json`, `vp6_multitask_rgb_weights.bin`.
 - `tools/presence_eval/` — Apple Silicon MPS multi-task training & live silicon benchmarking scripts (`train_multitask_vp6.py`, `train_multitask_rgb_vp6.py`, `bench_multitask_vp6.py`, `bench_multitask_rgb_vp6.py`, `gen_synth_dataset.py`, `eval_presence.py`, `tflite_int8_sim.py`).
-- `systemd/` — System units/scripts (`mtk-apu-ctl`, `mtk-apu.service`, `kukui-charge-limit`, `kukui-charge-limit.service`, `nftables-inet-filter.nft`, `nftables-no-global-flush.conf`) and user units/drop-ins (`vp6-vad-proxy.service`, `vp6-proximity.service`, `wyoming-satellite-vp6-vad.conf`, `kukui-display-agent-reliability.conf`).
+- `systemd/` — System units/scripts (`mtk-apu-ctl`, `mtk-apu.service`, `kukui-charge-limit`, `kukui-charge-limit.service`, `kukui-charge-limit-enforce.{service,timer}`, `nftables-inet-filter.nft`, `nftables-no-global-flush.conf`) and user units/drop-ins (`vp6-vad-proxy.service`, `vp6-proximity.service`, `wyoming-satellite-vp6-vad.conf`, `kukui-display-agent-reliability.conf`).
 
 ---
 
@@ -114,18 +114,20 @@ python3 /opt/mtk-apu/ha_health.py
 ### 4. Systemd Auto-Boot & Appliance Hardening
 
 ```bash
-# Core VP6 boot + EC 60–75% battery sustain limit
+# Core VP6 boot + EC 3960 mV CV AC-bypass limit (with 20–75% sustain backstop + 5m enforce timer)
 sudo install -Dm755 systemd/mtk-apu-ctl /usr/local/sbin/mtk-apu-ctl
 sudo install -Dm644 systemd/mtk-apu.service /etc/systemd/system/mtk-apu.service
 sudo install -Dm755 systemd/kukui-charge-limit /usr/local/sbin/kukui-charge-limit
 sudo install -Dm644 systemd/kukui-charge-limit.service /etc/systemd/system/kukui-charge-limit.service
+sudo install -Dm644 systemd/kukui-charge-limit-enforce.service /etc/systemd/system/kukui-charge-limit-enforce.service
+sudo install -Dm644 systemd/kukui-charge-limit-enforce.timer /etc/systemd/system/kukui-charge-limit-enforce.timer
 
 # Non-global-flush nftables firewall (preserves Docker ip/ip6 iptables chains)
 sudo install -Dm644 systemd/nftables-inet-filter.nft /etc/nftables.nft
 sudo install -Dm644 systemd/nftables-no-global-flush.conf /etc/systemd/system/nftables.service.d/10-no-global-flush.conf
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now mtk-apu.service kukui-charge-limit.service nftables.service
+sudo systemctl enable --now mtk-apu.service kukui-charge-limit.service kukui-charge-limit-enforce.timer nftables.service
 
 # User services
 mkdir -p ~/.config/systemd/user/wyoming-satellite.service.d ~/.config/systemd/user/kukui-display-agent.service.d

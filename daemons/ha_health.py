@@ -174,12 +174,15 @@ def collect_health() -> tuple[bool, list[dict[str, object]]]:
         rc_s, out_s, err_s = _run([str(cl_bin), "status"])
         if rc_s == 0 and out_s:
             cl_detail["status"] = out_s
-            m = re.search(r"60\D+75", out_s)
-            if not m:
+            m_cv = re.search(r"chg_v=(\d+)mV", out_s)
+            m_rng = re.search(r"lower=(-?\d+)%\s+upper=(-?\d+)%", out_s)
+            cv_ok = m_cv is not None and 3800 <= int(m_cv.group(1)) <= 4200
+            rng_ok = m_rng is not None and 20 <= int(m_rng.group(1)) <= int(m_rng.group(2)) <= 80
+            if not (cv_ok or rng_ok):
                 cl_ok = False
         elif err_s:
             cl_detail["status_note"] = err_s
-    add("charge_limit_60_75", cl_ok, cl_detail)
+    add("charge_limit", cl_ok, cl_detail)
 
     boot_opts = ""
     boot_ro = False

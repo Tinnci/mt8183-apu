@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ChromeOS EC battery sustain charge limit controller for kukui (EC_CMD_CHARGE_CONTROL v2)."""
+"""ChromeOS EC battery voltage-cap AC bypass & sustain controller for kukui."""
 from __future__ import annotations
 
 import argparse
@@ -9,11 +9,24 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 
 EC_CMD_CHARGE_CONTROL = 0x0096
 EC_CHARGE_CONTROL_MODE_NORMAL = 0
 EC_CHARGE_CONTROL_CMD_SET = 0
 EC_CHARGE_CONTROL_CMD_GET = 1
+
+EC_CMD_CHARGE_STATE = 0x00A0
+CHARGE_STATE_CMD_GET_STATE = 0
+CHARGE_STATE_CMD_GET_PARAM = 1
+CHARGE_STATE_CMD_SET_PARAM = 2
+CS_PARAM_CHG_VOLTAGE = 0
+DEFAULT_MAX_VOLTAGE_MV = 4400
+CV_DEFAULT_MV = 3960
+CV_MIN_MV = 3800
+CV_MAX_MV = 4250
+BACKSTOP_LOWER_PCT = 20
+BACKSTOP_DEFAULT_UPPER_PCT = 75
 
 # _IOWR(0xEC, 0, sizeof(struct cros_ec_command_v2_hdr == 20))
 IOCXCMD_V2 = (3 << 30) | (20 << 16) | (0xEC << 8) | 0
@@ -30,10 +43,9 @@ class CrosEcCmd(ctypes.Structure):
     ]
 
 
-def _ec_charge_control(cmd: int, mode: int = 0, lower: int = -1, upper: int = -1) -> tuple[int, int, int, int]:
-    req = CrosEcCmd(version=2, command=EC_CMD_CHARGE_CONTROL, outsize=8, insize=8)
-    packed = struct.pack("<IBBbb", mode, cmd, 0, lower, upper)
-    for i, b in enumerate(packed):
+def _ec_cmd(cmd: int, version: int, out_bytes: bytes, insize: int) -> bytes:
+    req = CrosEcCmd(version=version, command=cmd, outsize=len(out_bytes), insize=insize)
+    for i, b in enumerate(out_bytes):
         req.data[i] = b
     fd = os.open("/dev/cros_ec", os.O_RDWR)
     try:
@@ -41,49 +53,124 @@ def _ec_charge_control(cmd: int, mode: int = 0, lower: int = -1, upper: int = -1
     finally:
         os.close(fd)
     if req.result != 0:
-        raise RuntimeError(f"EC_CMD_CHARGE_CONTROL failed: ec_result={req.result}")
-    raw = bytes(req.data[:6])
-    r_mode, r_lower, r_upper = struct.unpack("<Ibb", raw)
+        raise RuntimeError(f"EC command 0x{cmd:04x} failed: ec_result={req.result}")
+    return bytes(req.data[:insize])
+
+
+def _ec_charge_control(cmd: int, mode: int = 0, lower: int = -1, upper: int = -1) -> tuple[int, int, int, int]:
+    raw = _ec_cmd(EC_CMD_CHARGE_CONTROL, 2, struct.pack("<IBBbb", mode, cmd, 0, lower, upper), 8)
+    r_mode, r_lower, r_upper = struct.unpack("<Ibb", raw[:6])
     return r_mode, 0, r_lower, r_upper
+
+
+def _ec_charge_state_get() -> tuple[int, int, int, int, int]:
+    raw = _ec_cmd(EC_CMD_CHARGE_STATE, 0, struct.pack("<B", CHARGE_STATE_CMD_GET_STATE), 20)
+    return struct.unpack("<iiiii", raw)
+
+
+def _ec_get_chg_voltage_mv() -> int:
+    raw = _ec_cmd(
+        EC_CMD_CHARGE_STATE,
+        0,
+        struct.pack("<BI", CHARGE_STATE_CMD_GET_PARAM, CS_PARAM_CHG_VOLTAGE),
+        4,
+    )
+    return struct.unpack("<I", raw)[0]
+
+
+def _ec_set_chg_voltage_mv(mv: int) -> None:
+    _ec_cmd(
+        EC_CMD_CHARGE_STATE,
+        0,
+        struct.pack("<BII", CHARGE_STATE_CMD_SET_PARAM, CS_PARAM_CHG_VOLTAGE, mv),
+        0,
+    )
 
 
 def _read_battery_sysfs() -> str:
     base = Path("/sys/class/power_supply/sbs-12-000b")
     cap = (base / "capacity").read_text().strip() if (base / "capacity").exists() else "?"
     st = (base / "status").read_text().strip() if (base / "status").exists() else "?"
-    return f"capacity={cap}% status={st}"
+    parts = [f"capacity={cap}%", f"status={st}"]
+    if (base / "voltage_now").exists():
+        v_mv = int((base / "voltage_now").read_text().strip()) / 1000.0
+        parts.append(f"V={v_mv:.0f}mV")
+    if (base / "current_now").exists():
+        i_ma = int((base / "current_now").read_text().strip()) / 1000.0
+        parts.append(f"I={i_ma:+.0f}mA")
+    return " ".join(parts)
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Configure ChromeOS EC sustain SoC limits")
+    p = argparse.ArgumentParser(description="Configure ChromeOS EC CV AC-bypass & sustain limits")
     sub = p.add_subparsers(dest="action", required=True)
 
-    p_set = sub.add_parser("set", help="Set sustain SoC range [lower, upper]")
+    p_cv = sub.add_parser("cv", help="Cap CV charge voltage for zero-current AC bypass")
+    p_cv.add_argument("mv", nargs="?", type=int, default=CV_DEFAULT_MV)
+    p_cv.add_argument("--backstop-upper", type=int, default=BACKSTOP_DEFAULT_UPPER_PCT)
+
+    p_set = sub.add_parser("set", help="Set sustain SoC range [lower, upper] (clears CV cap)")
     p_set.add_argument("lower", nargs="?", type=int, default=60)
     p_set.add_argument("upper", nargs="?", type=int, default=75)
 
-    sub.add_parser("status", help="Read current EC sustain configuration")
+    sub.add_parser("status", help="Read current EC voltage cap and sustain configuration")
     sub.add_parser("normal", help="Restore unrestricted battery charging")
 
     mode_names = {0: "normal", 1: "idle", 2: "discharge"}
     args = p.parse_args()
-    if args.action == "set":
+    if args.action == "cv":
+        if not (CV_MIN_MV <= args.mv <= CV_MAX_MV):
+            print(f"Invalid CV target: {CV_MIN_MV} <= {args.mv} <= {CV_MAX_MV} mV required", file=sys.stderr)
+            return 2
+        if not (60 <= args.backstop_upper <= 85):
+            print(f"Invalid backstop upper: 60 <= {args.backstop_upper} <= 85 required", file=sys.stderr)
+            return 2
+        mv = round(args.mv / 20) * 20
+        _mode, _cmd, cur_lower, cur_upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        sustain_changed = (cur_lower, cur_upper) != (BACKSTOP_LOWER_PCT, args.backstop_upper)
+        if sustain_changed:
+            _ec_charge_control(
+                EC_CHARGE_CONTROL_CMD_SET,
+                EC_CHARGE_CONTROL_MODE_NORMAL,
+                BACKSTOP_LOWER_PCT,
+                args.backstop_upper,
+            )
+            # Wait for the EC charge task loop (~250ms) so it does not overwrite CHG_VOLTAGE afterwards.
+            time.sleep(0.6)
+        if sustain_changed or _ec_get_chg_voltage_mv() != mv:
+            _ec_set_chg_voltage_mv(mv)
+        mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        chg_v = _ec_get_chg_voltage_mv()
+        mstr = mode_names.get(mode, str(mode))
+        print(
+            f"EC CV passthrough active: chg_v={chg_v}mV mode={mstr}({mode}) "
+            f"backstop={lower}%-{upper}% ({_read_battery_sysfs()})"
+        )
+    elif args.action == "set":
         if not (20 <= args.lower <= args.upper <= 100):
             print(f"Invalid bounds: 20 <= {args.lower} <= {args.upper} <= 100 required", file=sys.stderr)
             return 2
         _ec_charge_control(EC_CHARGE_CONTROL_CMD_SET, EC_CHARGE_CONTROL_MODE_NORMAL, args.lower, args.upper)
+        time.sleep(0.6)
+        if _ec_get_chg_voltage_mv() != DEFAULT_MAX_VOLTAGE_MV:
+            _ec_set_chg_voltage_mv(DEFAULT_MAX_VOLTAGE_MV)
         mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        chg_v = _ec_get_chg_voltage_mv()
         mstr = mode_names.get(mode, str(mode))
-        print(f"EC charge limit active: mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
+        print(f"EC charge limit active: chg_v={chg_v}mV mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
     elif args.action == "normal":
         _ec_charge_control(EC_CHARGE_CONTROL_CMD_SET, EC_CHARGE_CONTROL_MODE_NORMAL, -1, -1)
+        time.sleep(0.6)
+        _ec_set_chg_voltage_mv(DEFAULT_MAX_VOLTAGE_MV)
         mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        chg_v = _ec_get_chg_voltage_mv()
         mstr = mode_names.get(mode, str(mode))
-        print(f"EC charge limit cleared: mode={mstr}({mode}) lower={lower} upper={upper} ({_read_battery_sysfs()})")
+        print(f"EC charge limit cleared: chg_v={chg_v}mV mode={mstr}({mode}) lower={lower} upper={upper} ({_read_battery_sysfs()})")
     else:
         mode, _cmd, lower, upper = _ec_charge_control(EC_CHARGE_CONTROL_CMD_GET)
+        chg_v = _ec_get_chg_voltage_mv()
         mstr = mode_names.get(mode, str(mode))
-        print(f"mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
+        print(f"chg_v={chg_v}mV mode={mstr}({mode}) lower={lower}% upper={upper}% ({_read_battery_sysfs()})")
     return 0
 
 

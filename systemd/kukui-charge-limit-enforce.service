@@ -1,0 +1,7 @@
+[Unit]
+Description=Enforce ChromeOS EC Battery Voltage Cap (3960mV AC Bypass)
+After=kukui-charge-limit.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kukui-charge-limit cv 3960
