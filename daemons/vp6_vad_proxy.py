@@ -339,6 +339,73 @@ def _pcm16_rms(payload: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / n)
 
 
+MWW_SENSITIVITY_PRESETS: dict[str, dict[str, object]] = {
+    "conservative": {
+        "cutoff": 0.90,
+        "window": 5,
+        "vad_min_score": 0.30,
+        "vad_bypass_prob": 0.985,
+        "vad_gate": True,
+    },
+    "balanced": {
+        "cutoff": 0.84,
+        "window": 5,
+        "vad_min_score": 0.20,
+        "vad_bypass_prob": 0.90,
+        "vad_gate": True,
+    },
+    "sensitive": {
+        "cutoff": 0.78,
+        "window": 4,
+        "vad_min_score": 0.15,
+        "vad_bypass_prob": 0.86,
+        "vad_gate": True,
+    },
+    "high": {
+        "cutoff": 0.72,
+        "window": 4,
+        "vad_min_score": 0.0,
+        "vad_bypass_prob": 0.0,
+        "vad_gate": False,
+    },
+}
+
+
+def resolve_mww_sensitivity_settings(args: argparse.Namespace) -> dict[str, object]:
+    """Resolve effective microWakeWord sensitivity settings from preset, env, and CLI overrides."""
+    raw_preset = getattr(args, "mww_sensitivity", None) or os.environ.get("VP6_MWW_SENSITIVITY") or "balanced"
+    preset_name = str(raw_preset).strip().lower()
+    if preset_name not in MWW_SENSITIVITY_PRESETS:
+        preset_name = "balanced"
+    preset = dict(MWW_SENSITIVITY_PRESETS[preset_name])
+
+    cutoff = getattr(args, "mww_cutoff", None)
+    if cutoff is None and os.environ.get("VP6_MWW_CUTOFF"):
+        cutoff = float(os.environ["VP6_MWW_CUTOFF"])
+    window = getattr(args, "mww_window", None)
+    if window is None and os.environ.get("VP6_MWW_WINDOW"):
+        window = int(os.environ["VP6_MWW_WINDOW"])
+    vad_min = getattr(args, "mww_vad_min_score", None)
+    if vad_min is None and os.environ.get("VP6_MWW_VAD_MIN_SCORE"):
+        vad_min = float(os.environ["VP6_MWW_VAD_MIN_SCORE"])
+    vad_bypass = getattr(args, "mww_vad_bypass_prob", None)
+    if vad_bypass is None and os.environ.get("VP6_MWW_VAD_BYPASS_PROB"):
+        vad_bypass = float(os.environ["VP6_MWW_VAD_BYPASS_PROB"])
+
+    no_vad_gate = bool(getattr(args, "no_mww_vad_gate", False)) or (
+        os.environ.get("VP6_NO_MWW_VAD_GATE", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+    return {
+        "preset": preset_name,
+        "cutoff": float(cutoff if cutoff is not None else preset["cutoff"]),
+        "window": int(window if window is not None else preset["window"]),
+        "vad_min_score": float(vad_min if vad_min is not None else preset["vad_min_score"]),
+        "vad_bypass_prob": float(vad_bypass if vad_bypass is not None else preset["vad_bypass_prob"]),
+        "vad_gate": (not no_vad_gate) and bool(preset["vad_gate"]),
+    }
+
+
 def should_veto_mww_detection(
     avg_prob: float,
     vad_score: float,
@@ -353,6 +420,7 @@ def should_veto_mww_detection(
 class WyomingVADProxyServer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.mww_settings = resolve_mww_sensitivity_settings(args)
         self.vad_lock = asyncio.Lock()
         self.vad: Optional[VP6AudioVAD] = None
         self.mww: Optional[object] = None
@@ -415,8 +483,10 @@ class WyomingVADProxyServer:
                     config_path=self.args.mww_config,
                     fe_lib_path=self.args.mww_fe_lib,
                     core=self.args.core,
+                    probability_cutoff=float(self.mww_settings["cutoff"]),
+                    sliding_window_size=int(self.mww_settings["window"]),
                 )
-                if not getattr(self.args, "no_mww_vad_gate", False):
+                if bool(self.mww_settings["vad_gate"]):
                     try:
                         self.vad = VP6AudioVAD(core=self.args.core, apu=self.mww.apu)
                     except Exception as vad_exc:
@@ -426,12 +496,15 @@ class WyomingVADProxyServer:
                 self.gate_state = STATE_NATIVE_MWW
                 self._vad_was_lost = False
                 LOG.info(
-                    "Initialized native VP6 Core %d microWakeWord (%s, cutoff=%.2f, win=%d, vad_gate=%s)",
+                    "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_min=%.2f, vad_bypass=%.3f)",
                     self.args.core,
                     self.mww.wake_word,
+                    self.mww_settings["preset"],
                     self.mww.probability_cutoff,
                     self.mww.sliding_window_size,
                     self.vad is not None,
+                    float(self.mww_settings["vad_min_score"]),
+                    float(self.mww_settings["vad_bypass_prob"]),
                 )
                 return True
             except Exception as exc:
@@ -682,6 +755,8 @@ class WyomingVADProxyServer:
         mww_pcm_ring = bytearray()
         mww_ring_max = VP6AudioVAD.WINDOW_SAMPLES * 2
         last_vad_cal_ts = 0.0
+        vad_peak_score = 0.0
+        vad_peak_until = 0.0
         preroll: deque[bytes] = deque(maxlen=self.args.preroll_chunks)
         priming_until = 0.0
         active_until = 0.0
@@ -761,6 +836,8 @@ class WyomingVADProxyServer:
                     pcm_accum.clear()
                     mww_pcm_ring.clear()
                     preroll.clear()
+                    vad_peak_score = 0.0
+                    vad_peak_until = 0.0
                     now = time.monotonic()
                     if self.mww is not None and streaming_native and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
                         async with self.vad_lock:
@@ -787,6 +864,8 @@ class WyomingVADProxyServer:
                     pcm_accum.clear()
                     mww_pcm_ring.clear()
                     preroll.clear()
+                    vad_peak_score = 0.0
+                    vad_peak_until = 0.0
                     if up_w is not None:
                         up_w.write(raw_frame)
                         await up_w.drain()
@@ -830,7 +909,7 @@ class WyomingVADProxyServer:
                             det_hit = any(r["detected"] for r in chunk_res)
                             vad_gate_on = (
                                 self.vad is not None
-                                and not getattr(self.args, "no_mww_vad_gate", False)
+                                and bool(self.mww_settings["vad_gate"])
                                 and len(mww_pcm_ring) >= mww_ring_max
                             )
                             if det_hit and now >= cooldown_until:
@@ -840,11 +919,16 @@ class WyomingVADProxyServer:
                                         if cur_vad is not None:
                                             vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
                                             self.last_vad_score = float(vad_res["score"])
+                                    effective_vad = max(
+                                        self.last_vad_score,
+                                        vad_peak_score if now <= vad_peak_until else 0.0,
+                                    )
+                                    self.last_vad_score = effective_vad
                                     if should_veto_mww_detection(
                                         self.last_avg_prob,
-                                        self.last_vad_score,
-                                        min_vad_score=float(getattr(self.args, "mww_vad_min_score", 0.30)),
-                                        bypass_prob=float(getattr(self.args, "mww_vad_bypass_prob", 0.985)),
+                                        effective_vad,
+                                        min_vad_score=float(self.mww_settings["vad_min_score"]),
+                                        bypass_prob=float(self.mww_settings["vad_bypass_prob"]),
                                     ):
                                         self.vetoed_detections += 1
                                         cooldown_until = now + min(0.5, self.args.cooldown_s)
@@ -875,13 +959,16 @@ class WyomingVADProxyServer:
                                         await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
                                 self._schedule_telemetry(force=True)
                                 continue
-                            if vad_gate_on and (now - last_vad_cal_ts) >= 1.0:
+                            if vad_gate_on and (now - last_vad_cal_ts) >= 0.12:
                                 last_vad_cal_ts = now
                                 async with self.vad_lock:
                                     cur_vad = self.vad
                                     if cur_vad is not None:
                                         vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
                                         self.last_vad_score = float(vad_res["score"])
+                                if now > vad_peak_until or self.last_vad_score >= vad_peak_score:
+                                    vad_peak_score = self.last_vad_score
+                                    vad_peak_until = now + 0.45
                         self._schedule_telemetry()
                         continue
                     except Exception as exc:
@@ -1114,8 +1201,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mww-config", default=str(MWW_CONFIG_PATH))
     p.add_argument("--mww-fe-lib", default=str(MWW_FE_LIB_PATH))
     p.add_argument("--cooldown-s", type=float, default=1.5)
-    p.add_argument("--mww-vad-min-score", type=float, default=0.30)
-    p.add_argument("--mww-vad-bypass-prob", type=float, default=0.985)
+    p.add_argument(
+        "--mww-sensitivity",
+        choices=sorted(MWW_SENSITIVITY_PRESETS),
+        default=None,
+        help="Wakeword sensitivity preset (default: balanced or VP6_MWW_SENSITIVITY)",
+    )
+    p.add_argument("--mww-cutoff", type=float, default=None)
+    p.add_argument("--mww-window", type=int, default=None)
+    p.add_argument("--mww-vad-min-score", type=float, default=None)
+    p.add_argument("--mww-vad-bypass-prob", type=float, default=None)
     p.add_argument("--no-mww-vad-gate", action="store_true")
     p.add_argument("--listen-host", default="127.0.0.1")
     p.add_argument("--listen-port", type=int, default=10401)

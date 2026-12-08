@@ -149,7 +149,7 @@ class _CaptureAudioMonitor:
         self._level_path = self._runtime_dir / "kukui-capture-level"
         self._level_tmp = self._level_path.with_suffix(f".{os.getpid()}.tmp")
         self.preroll_ms = float(
-            os.environ.get("KUKUI_PREROLL_MS", "250") if preroll_ms is None else preroll_ms
+            os.environ.get("KUKUI_PREROLL_MS", "450") if preroll_ms is None else preroll_ms
         )
         self.no_speech_timeout_s = float(
             os.environ.get("KUKUI_NO_SPEECH_TIMEOUT_S", "5.0")
@@ -229,6 +229,24 @@ class _CaptureAudioMonitor:
         return False
 
 
+def _is_no_text_recognized_error(text: str) -> bool:
+    raw = text.strip()
+    if not raw:
+        return False
+    if raw == "No text recognized":
+        return True
+    if raw.startswith("{"):
+        with contextlib.suppress(ValueError, TypeError):
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                code = str(data.get("code") or "").strip().lower()
+                msg = str(data.get("text") or "").strip().lower()
+                if code == "stt-no-text-recognized" or msg == "no text recognized":
+                    return True
+    return False
+
+
 def build_voice_event_payload(kind: str, text: str = "") -> dict[str, object]:
     """Mirror voice-event.py payload normalization without writing raw text to logs."""
     summary = ""
@@ -251,7 +269,7 @@ def build_voice_event_payload(kind: str, text: str = "") -> dict[str, object]:
             response = cleaned[:240]
             summary = response
     elif kind == "error":
-        kind = "no_input" if text.strip() == "No text recognized" else "error"
+        kind = "no_input" if _is_no_text_recognized_error(text) else "error"
     payload: dict[str, object] = {"source": "satellite", "phase": kind, "status": "ok"}
     if summary:
         payload["summary"] = summary

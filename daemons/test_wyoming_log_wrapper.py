@@ -243,11 +243,27 @@ def test_disconnect_grace_timer() -> None:
     asyncio.run(_run())
 
 
+def test_no_text_recognized_json_maps_to_no_input() -> None:
+    from wyoming_log_wrapper import build_voice_event_payload
+
+    p1 = build_voice_event_payload(
+        "error",
+        '{"type":"error","data":{"text":"No text recognized","code":"stt-no-text-recognized"}}',
+    )
+    assert p1["phase"] == "no_input"
+    p2 = build_voice_event_payload(
+        "error",
+        '{"type":"error","data":{"text":"speech-to-text failed","code":"stt-stream-failed"}}',
+    )
+    assert p2["phase"] == "error"
+
+
 def main() -> None:
     test_pcm_level_and_audio_env()
     test_capture_monitor_preroll_rms_and_nospeech()
     test_uds_client_and_inproc_snd_playback_and_abort()
     test_disconnect_grace_timer()
+    test_no_text_recognized_json_maps_to_no_input()
     print("ALL WYOMING LOG WRAPPER TESTS PASSED!")
 
 

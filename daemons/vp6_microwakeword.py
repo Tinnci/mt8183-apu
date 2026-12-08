@@ -295,6 +295,8 @@ class VP6MicroWakeWord:
         config_path: Path | str = DEFAULT_CONFIG_PATH,
         fe_lib_path: Path | str = DEFAULT_FE_LIB_PATH,
         core: int = 0,
+        probability_cutoff: Optional[float] = None,
+        sliding_window_size: Optional[int] = None,
     ) -> None:
         self.core = int(core)
         self.model_path = Path(model_path)
@@ -303,8 +305,18 @@ class VP6MicroWakeWord:
         cfg = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
         micro_cfg = cfg.get("micro", {})
         self.wake_word = str(cfg.get("wake_word", "Alexa"))
-        self.probability_cutoff = float(micro_cfg.get("probability_cutoff", 0.9))
-        self.sliding_window_size = int(micro_cfg.get("sliding_window_size", 5))
+        default_cutoff = float(micro_cfg.get("probability_cutoff", 0.9))
+        default_window = int(micro_cfg.get("sliding_window_size", 5))
+        self.probability_cutoff = (
+            max(0.05, min(0.999, float(probability_cutoff)))
+            if probability_cutoff is not None
+            else default_cutoff
+        )
+        self.sliding_window_size = (
+            max(1, int(sliding_window_size))
+            if sliding_window_size is not None
+            else default_window
+        )
         self.feature_step_size = int(micro_cfg.get("feature_step_size", 10))
 
         self.fe = MicroFrontend(fe_lib_path)

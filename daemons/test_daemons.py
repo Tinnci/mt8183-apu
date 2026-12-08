@@ -40,6 +40,7 @@ from vp6_vad_proxy import (
     WyomingVADProxyServer,
     _encode_wyoming_frame,
     _read_wyoming_frame,
+    resolve_mww_sensitivity_settings,
     should_veto_mww_detection,
 )
 
@@ -740,6 +741,19 @@ def test_fusion_and_vad_gate_policy() -> None:
     assert should_veto_mww_detection(0.88, 0.015) is True
     assert should_veto_mww_detection(0.86, 0.85) is False
     assert should_veto_mww_detection(0.992, 0.10) is False
+
+    # Balanced preset prevents 0.9175 / 0.9832 soft/far-field veto while still gating < 0.90 non-speech
+    import argparse
+    bal = resolve_mww_sensitivity_settings(argparse.Namespace())
+    assert bal["preset"] == "balanced" and bal["cutoff"] == 0.84 and bal["window"] == 5
+    assert should_veto_mww_detection(
+        0.9175, 0.0, min_vad_score=float(bal["vad_min_score"]), bypass_prob=float(bal["vad_bypass_prob"])
+    ) is False
+    assert should_veto_mww_detection(
+        0.85, 0.05, min_vad_score=float(bal["vad_min_score"]), bypass_prob=float(bal["vad_bypass_prob"])
+    ) is True
+    sens = resolve_mww_sensitivity_settings(argparse.Namespace(mww_sensitivity="sensitive", mww_cutoff=0.80))
+    assert sens["preset"] == "sensitive" and sens["cutoff"] == 0.80 and sens["window"] == 4
 
     # 2. Core 1 static-BG hard-negative veto vs moving person vs metric depth refinement
     assert fuse_presence_and_spatial(
