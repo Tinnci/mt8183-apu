@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from display_arbiter import ControlTier, DisplayArbiter
+from display_arbiter import DisplayArbiter
 
 
 def test_physical_overrides_remote_off() -> None:

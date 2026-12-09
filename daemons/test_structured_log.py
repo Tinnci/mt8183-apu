@@ -40,7 +40,7 @@ def test_syslog_priority_prefixes() -> None:
     lines = _capture_emit("vp6-test", logging.DEBUG, True, emit)
     assert len(lines) == 5, lines
     expected_prios = ["<2>", "<3>", "<4>", "<6>", "<7>"]
-    for line, prefix in zip(lines, expected_prios):
+    for line, prefix in zip(lines, expected_prios, strict=True):
         assert line.startswith(prefix), f"Expected {prefix!r} prefix in {line!r}"
         obj = json.loads(line[len(prefix):])
         assert obj["svc"] == "vp6-test"
@@ -61,11 +61,11 @@ def test_env_detection_and_interactive_mode() -> None:
     old_js = os.environ.get("JOURNAL_STREAM")
     try:
         os.environ["JOURNAL_STREAM"] = "8:12345"
-        lines_js = _capture_emit("svc-a", logging.INFO, None, lambda l: l.warning("w1"))
+        lines_js = _capture_emit("svc-a", logging.INFO, None, lambda lg: lg.warning("w1"))
         assert lines_js[0].startswith("<4>{\"svc\":\"svc-a\""), lines_js
 
         os.environ.pop("JOURNAL_STREAM", None)
-        lines_tty = _capture_emit("svc-a", logging.INFO, None, lambda l: l.warning("w2"))
+        lines_tty = _capture_emit("svc-a", logging.INFO, None, lambda lg: lg.warning("w2"))
         assert not lines_tty[0].startswith("<"), lines_tty
         ts_part, json_part = lines_tty[0].split(" ", 1)
         assert "T" in ts_part, ts_part

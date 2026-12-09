@@ -21,7 +21,6 @@ from pathlib import Path
 import signal
 import struct
 import subprocess
-import sys
 import time
 from typing import Optional
 import urllib.error
@@ -256,7 +255,7 @@ def update_bg_ref_gray96(
         return gray96
     keep = alpha_den - alpha_num
     half = alpha_den // 2
-    return bytes(((b * keep + g * alpha_num + half) // alpha_den) for b, g in zip(bg_ref, gray96))
+    return bytes(((b * keep + g * alpha_num + half) // alpha_den) for b, g in zip(bg_ref, gray96, strict=True))
 
 
 def fuse_presence_and_spatial(
@@ -573,7 +572,7 @@ class V4L2Cam:
             return 0.0
         if self._has_neon_mad:
             return float(self._lib.v4l2_cam_motion_mad(a, b, n))
-        return sum(abs(x - y) for x, y in zip(a[::4], b[::4])) / max(1, (n + 3) // 4)
+        return sum(abs(x - y) for x, y in zip(a[::4], b[::4], strict=True)) / max(1, (n + 3) // 4)
 
     def close(self) -> None:
         if self._cam:

@@ -27,10 +27,10 @@ import struct
 import tempfile
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Optional
 import uuid
 
 try:
@@ -100,7 +100,7 @@ class ArbiterDecision:
 class DisplayArbiter:
     """In-RAM 5-tier physical-first display arbiter with probabilistic VP6 gating."""
 
-    DEFAULT_LEASES_S: dict[ControlTier, float] = {
+    DEFAULT_LEASES_S: ClassVar[dict[ControlTier, float]] = {
         ControlTier.PHYSICAL: 120.0,
         ControlTier.LOCAL_VOICE: 30.0,
         ControlTier.REMOTE_HA: 300.0,
@@ -453,6 +453,7 @@ class PhysicalInputMonitor:
                 os.close(fd)
         self._fds.clear()
         self.attached_names = []
+        self._bg_tasks: set[asyncio.Task[None]] = set()
 
     def _on_readable(
         self,
@@ -493,11 +494,15 @@ class PhysicalInputMonitor:
         if saw_power and (now - self._last_power_ts) >= self.power_debounce_s:
             self._last_power_ts = now
             self._last_trigger_ts = now
-            asyncio.create_task(callback(f"power_button:{dev_name}", True))
+            t = asyncio.create_task(callback(f"power_button:{dev_name}", True))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
         elif saw_activity and (now - self._last_trigger_ts) >= self.debounce_s:
             self._last_trigger_ts = now
             reason = "touch" if "27c6" in dev_name.lower() or "touch" in dev_name.lower() else "key_or_button"
-            asyncio.create_task(callback(f"{reason}:{dev_name}", False))
+            t = asyncio.create_task(callback(f"{reason}:{dev_name}", False))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
 
     async def run(self, callback: Callable[[str, bool], Awaitable[None]]) -> None:
         loop = asyncio.get_running_loop()

@@ -453,7 +453,7 @@ def test_microwakeword_core0() -> None:
                 w.write(hdr_c)
             await w.drain()
             deadline = time.monotonic() + 3.0
-            while srv_obj.total_chunks < 30 and time.monotonic() < deadline:
+            while srv_obj.total_chunks < 30 and time.monotonic() < deadline:  # noqa: ASYNC110
                 await asyncio.sleep(0.05)
             assert srv_obj.total_chunks == 30, f"Expected 30 chunks, got {srv_obj.total_chunks}"
             assert srv_obj.forwarded_chunks == 0, f"Expected 0 forwarded chunks in native mode, got {srv_obj.forwarded_chunks}"

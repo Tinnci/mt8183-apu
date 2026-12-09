@@ -325,7 +325,11 @@ class EarconEngine:
                     self.active_cue_name = None
                     self._write_pid(None)
 
-        asyncio.create_task(_reap(proc))
+        reap_task = asyncio.create_task(_reap(proc))
+        if not hasattr(self, "_bg_tasks"):
+            self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._bg_tasks.add(reap_task)
+        reap_task.add_done_callback(self._bg_tasks.discard)
         return {
             "ok": True,
             "cue": cue,

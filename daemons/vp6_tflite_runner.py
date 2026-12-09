@@ -32,7 +32,6 @@ from mtk_apu import (
     APU_GRAPH_OP_CONV2D_I8,
     APU_GRAPH_OP_DEPTHWISE_CONV2D_I8,
     APU_GRAPH_OP_GEMM_I8,
-    APUBuffer,
     ApuAvgpoolI8Args,
     ApuConv2dI8Args,
     ApuGemmI8Args,

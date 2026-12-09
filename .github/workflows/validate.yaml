@@ -1,0 +1,51 @@
+name: Validate
+
+on:
+  workflow_call:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check VERSION sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            python3 scripts/bump_version.py --check --with-tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/bump_version.py --check
+          fi
+
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install ruff==0.16.10
+      - name: Ruff strict check
+        run: ruff check daemons/*.py scripts/*.py
+      - name: Run host-runnable daemon tests
+        working-directory: daemons
+        run: |
+          python3 test_wyoming_log_wrapper.py
+          python3 test_structured_log.py
+          python3 test_http_router.py

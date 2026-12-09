@@ -439,12 +439,21 @@ class KukuiHttpRouter:
                 payload["corr_id"] = corr_id
             elif payload.get("corr_id") and not corr_id:
                 corr_id = str(payload["corr_id"]).strip()[:32]
+            bg_tasks = getattr(agent, "_http_bg_tasks", None)
+            if bg_tasks is None:
+                bg_tasks = set()
+                with contextlib.suppress(Exception):
+                    agent._http_bg_tasks = bg_tasks
             if str(payload.get("phase") or "") == "playback_started" and hasattr(agent, "_stop_feedback_and_cues"):
-                asyncio.create_task(agent._stop_feedback_and_cues())
+                t1 = asyncio.create_task(agent._stop_feedback_and_cues())
+                bg_tasks.add(t1)
+                t1.add_done_callback(bg_tasks.discard)
             req_cue = str(payload.get("request_cue") or "").strip()
             ev = agent._set_voice_event(payload)
             if req_cue:
-                asyncio.create_task(agent.play_voice_cue({"cue": req_cue}))
+                t2 = asyncio.create_task(agent.play_voice_cue({"cue": req_cue}))
+                bg_tasks.add(t2)
+                t2.add_done_callback(bg_tasks.discard)
             return 200, {"ok": True, "event": ev, "cue_scheduled": req_cue or None}, corr_id
 
         payload_routes: dict[str, Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]] = {

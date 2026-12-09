@@ -18,7 +18,7 @@ import shutil
 import signal
 import sys
 import time
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, ClassVar, Optional, Union
 from urllib.parse import urlsplit
 import uuid
 
@@ -451,7 +451,7 @@ class _ProcStatusProxy:
 class _InprocSndClient:
     """In-process replacement for snd-command-wrapper.sh + audio-level.py + curl."""
 
-    _active_clients: set[_InprocSndClient] = set()
+    _active_clients: ClassVar[set[_InprocSndClient]] = set()
 
     def __init__(
         self,
@@ -805,14 +805,18 @@ class _InprocHookDispatcher:
         )
         await self.orig_runner(command, command_input)
 
-    async def _fallback_script(self, script_name: str, arg: str, *, wait: bool) -> None:
+    @staticmethod
+    def _resolve_fallback_script_path(script_name: str) -> str:
         base_dir = Path(__file__).resolve().parent
         # Fall back to standard wyoming_satellite dir when running from /opt/mtk-apu in tests.
         if not (base_dir / script_name).exists():
             alt = Path.home() / "wyoming_satellite" / script_name
             if alt.exists():
                 base_dir = alt.parent
-        script = str(base_dir / script_name)
+        return str(base_dir / script_name)
+
+    async def _fallback_script(self, script_name: str, arg: str, *, wait: bool) -> None:
+        script = await asyncio.to_thread(self._resolve_fallback_script_path, script_name)
         proc = await asyncio.create_subprocess_exec(
             "/bin/sh",
             script,

@@ -34,7 +34,6 @@ from mtk_apu import (
     APU_GRAPH_OP_DEPTHWISE_CONV2D_I8,
     APU_GRAPH_OP_GEMM_I8,
     APU_GRAPH_OP_SHIFT_CONCAT_I8,
-    APUBuffer,
     ApuConv2dI8Args,
     ApuGemmI8Args,
     ApuGraphStep,

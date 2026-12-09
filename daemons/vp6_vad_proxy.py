@@ -675,7 +675,9 @@ class WyomingVADProxyServer:
         self.last_mqtt_pub = now
         self._mqtt_task_busy = True
         voice_s, gate_s, attrs = self._snapshot_telemetry()
-        asyncio.create_task(self._send_telemetry_async(voice_s, gate_s, attrs))
+        task = asyncio.create_task(self._send_telemetry_async(voice_s, gate_s, attrs))
+        self._client_tasks.add(task)
+        task.add_done_callback(self._client_tasks.discard)
 
     async def _open_upstream(self) -> tuple[Optional[asyncio.StreamReader], Optional[asyncio.StreamWriter]]:
         retry_delays = (0.5, 1.0, 2.0, 2.0, 3.0)

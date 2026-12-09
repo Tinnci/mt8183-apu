@@ -32,8 +32,8 @@ def _format_remaining_duration(seconds_left: float, *, english: bool) -> str:
     if minutes >= 60:
         hours = minutes / 60.0
         val = f"{hours:.1f}".rstrip("0").rstrip(".")
-        return f" ({val}h)" if english else f" ({val}h)"
-    return f" ({minutes}m)" if english else f" ({minutes}m)"
+        return f" ({val}h)"
+    return f" ({minutes}m)"
 
 
 def _derive_room_switch_entity_id(comfort_entity_id: str) -> str:
