@@ -182,6 +182,18 @@ def collect_health() -> tuple[bool, list[dict[str, object]]]:
                 cl_ok = False
         elif err_s:
             cl_detail["status_note"] = err_s
+    vbus_path = Path("/sys/class/power_supply/CROS_USBPD_CHARGER0/voltage_now")
+    online_path = Path("/sys/class/power_supply/CROS_USBPD_CHARGER0/online")
+    if vbus_path.is_file() and online_path.is_file():
+        try:
+            usb_online = online_path.read_text().strip() == "1"
+            vbus_mv = int(vbus_path.read_text().strip()) // 1000
+            cl_detail["usb_online"] = usb_online
+            cl_detail["vbus_mv"] = vbus_mv
+            if usb_online and vbus_mv < 4550:
+                cl_detail["vbus_warning"] = f"low Vbus ({vbus_mv}mV < 4550mV); check USB cable/adapter"
+        except (OSError, ValueError):
+            pass
     add("charge_limit", cl_ok, cl_detail)
 
     boot_opts = ""
