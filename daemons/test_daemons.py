@@ -818,6 +818,7 @@ def test_vad_proxy_observability_metrics() -> None:
     proxy.args = SimpleNamespace(no_mww_vad_gate=False)
     proxy.vad = object()
     proxy.neural_vad = object()
+    proxy.fused_mww = None
     proxy.vad_backend = "neural_vad"
     proxy.mode = "native_mww"
     proxy.gate_state = "native_mww"
@@ -868,6 +869,8 @@ def test_vad_proxy_observability_metrics() -> None:
     assert gate_state == "native_mww"
     assert attrs["forwarded_applicable"] is False
     assert attrs["vad_backend"] == "neural_vad"
+    assert attrs["graph_fused"] is False
+    assert attrs["fused_steps"] == 0
     assert attrs["neural_vad_prob"] == 0.0234
     assert attrs["neural_vad_ms"] == 4.15
     assert attrs["mww_vp6_ms"] == 7.42
@@ -1037,6 +1040,97 @@ def test_neural_vad_graph_and_shared_apu() -> None:
     print(f"  [PASS] vad.tflite compiled ({nvad.num_steps} graph steps) with shared APU OK")
 
 
+def test_fused_mww_graph_bo_remapping() -> None:
+    """Verify VP6FusedMicroWakeWord packs alexa + vad into 1 exec_graph with clean BO remap."""
+    import ctypes
+    from pathlib import Path
+    import struct
+
+    from vp6_microwakeword import VP6FusedMicroWakeWord, VP6MicroWakeWord
+
+    class _FakeBO:
+        def __init__(self, size: int) -> None:
+            self.buf = bytearray(size)
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.buf[: len(data)] = data
+
+        def read(self, n: int) -> bytes:
+            return bytes(self.buf[:n])
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeAPU:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_num_steps = 0
+            self.last_bo_count = 0
+
+        def is_online(self, _core: int) -> bool:
+            return True
+
+        def alloc_bo(self, size: int) -> _FakeBO:
+            return _FakeBO(size)
+
+        def exec_graph(self, _steps_bo, num_steps: int, data_bos, core: int = 0) -> int:
+            self.calls += 1
+            self.last_num_steps = num_steps
+            self.last_bo_count = len(data_bos)
+            assert core == 0
+            # Write distinct signed logits at offset 0 (alexa zp=24) and offset 4 (vad zp=-5)
+            data_bos[-1].write(struct.pack("<bxxx b", 40, -25))
+            return 1080000
+
+        def close(self) -> None:
+            pass
+
+    models_dir = Path(__file__).resolve().parent / "models"
+    if not (models_dir / "alexa.tflite").exists() or not (models_dir / "vad.tflite").exists():
+        print("  [SKIP] alexa.tflite or vad.tflite missing")
+        return
+
+    apu = _FakeAPU()
+    mww = VP6MicroWakeWord(
+        model_path=models_dir / "alexa.tflite",
+        config_path=models_dir / "alexa.json",
+        core=0,
+        apu=apu,
+        own_frontend=False,
+    )
+    nvad = VP6MicroWakeWord(
+        model_path=models_dir / "vad.tflite",
+        config_path=models_dir / "vad.json",
+        core=0,
+        apu=apu,
+        own_frontend=False,
+    )
+    fused = VP6FusedMicroWakeWord([mww, nvad])
+    assert fused.num_steps == mww.num_steps + nvad.num_steps
+    assert len(fused.data_bos) == 10
+    mr, nr = fused.infer_pair(bytes(3 * 40))
+    assert apu.calls == 1 and apu.last_bo_count == 10
+    assert apu.last_num_steps == mww.num_steps + nvad.num_steps
+    assert mr["q_logit"] == 40 and nr["q_logit"] == -25
+    assert mr["prob"] > 0.5 > nr["prob"]
+    # Spot-check first step of both subgraphs reads shared_in_bo (9)
+    from mtk_apu import ApuGraphStep
+    step_sz = ctypes.sizeof(ApuGraphStep)
+    raw_steps = fused.steps_bo.read(fused.num_steps * step_sz)
+    s0 = ApuGraphStep.from_buffer_copy(raw_steps[0:step_sz])
+    sv0 = ApuGraphStep.from_buffer_copy(raw_steps[mww.num_steps * step_sz : (mww.num_steps + 1) * step_sz])
+    sm_last = ApuGraphStep.from_buffer_copy(raw_steps[(mww.num_steps - 1) * step_sz : mww.num_steps * step_sz])
+    sv_last = ApuGraphStep.from_buffer_copy(raw_steps[(fused.num_steps - 1) * step_sz : fused.num_steps * step_sz])
+    assert s0.a_bo == 9 and sv0.a_bo == 9
+    assert sm_last.c_bo == 10 and sm_last.c_off == 0
+    assert sv_last.c_bo == 10 and sv_last.c_off == 4
+    fused.close()
+    nvad.close()
+    mww.close()
+    print(f"  [PASS] Fused alexa+vad graph ({fused.num_steps} steps, 10 BOs, 1 RPMsg) OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
@@ -1046,6 +1140,7 @@ if __name__ == "__main__":
     test_resolve_camera_video_dev()
     test_ensure_camera_media_pipeline()
     test_neural_vad_graph_and_shared_apu()
+    test_fused_mww_graph_bo_remapping()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()

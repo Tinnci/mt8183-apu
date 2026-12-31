@@ -625,6 +625,7 @@ class VP6MicroWakeWord:
         self.state_bo = self.apu.alloc_bo(max(4, len(self._state_init)))
         self.state_bo.write(self._state_init)
 
+        self._graph_steps: list[ApuGraphStep] = list(graph_steps)
         self.num_steps = len(graph_steps)
         step_size = ctypes.sizeof(ApuGraphStep)
         steps_buf = bytearray(self.num_steps * step_size)
@@ -667,19 +668,9 @@ class VP6MicroWakeWord:
         if self._owns_apu:
             self.apu.close()
 
-    def infer_feature_chunk(self, feat_3x40_i8: bytes) -> dict[str, float | int]:
-        """Run 1 batched VP6 Core 0 graph step on a [1, 3, 40] INT8 spectrogram chunk."""
-        expected = self.chunk_frames * MicroFrontend.CHANNELS
-        if len(feat_3x40_i8) != expected:
-            raise ValueError(f"Expected {expected} bytes, got {len(feat_3x40_i8)}")
-        self.act_bos[0].write(feat_3x40_i8)
-        t0 = time.monotonic()
-        cyc = self.apu.exec_graph(self.steps_bo, self.num_steps, self.data_bos, core=self.core)
-        raw = self.out_bo_ref.read(1)
-        q_logit = struct.unpack_from("<b", raw, 0)[0]
-        logit = (q_logit - self.logit_zp) * self.logit_scale
+    def _record_logit(self, q_logit: int, cycles: int, vp6_ms: float) -> dict[str, float | int]:
+        logit = (int(q_logit) - self.logit_zp) * self.logit_scale
         prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
-        vp6_ms = (time.monotonic() - t0) * 1000.0
         self._prob_window.append(prob)
         avg_prob = sum(self._prob_window) / len(self._prob_window)
         self.last_prob = prob
@@ -690,9 +681,22 @@ class VP6MicroWakeWord:
             "prob": prob,
             "avg_prob": avg_prob,
             "detected": 1 if (len(self._prob_window) >= self.sliding_window_size and avg_prob >= self.probability_cutoff) else 0,
-            "cycles": int(cyc),
-            "vp6_ms": vp6_ms,
+            "cycles": int(cycles),
+            "vp6_ms": float(vp6_ms),
         }
+
+    def infer_feature_chunk(self, feat_3x40_i8: bytes) -> dict[str, float | int]:
+        """Run 1 batched VP6 Core 0 graph step on a [1, 3, 40] INT8 spectrogram chunk."""
+        expected = self.chunk_frames * MicroFrontend.CHANNELS
+        if len(feat_3x40_i8) != expected:
+            raise ValueError(f"Expected {expected} bytes, got {len(feat_3x40_i8)}")
+        self.act_bos[0].write(feat_3x40_i8)
+        t0 = time.monotonic()
+        cyc = self.apu.exec_graph(self.steps_bo, self.num_steps, self.data_bos, core=self.core)
+        raw = self.out_bo_ref.read(1)
+        q_logit = struct.unpack_from("<b", raw, 0)[0]
+        vp6_ms = (time.monotonic() - t0) * 1000.0
+        return self._record_logit(q_logit, int(cyc), vp6_ms)
 
     def extract_feature_chunks(self, pcm16_bytes: bytes) -> list[bytes]:
         """Consume 16 kHz mono s16le PCM and return [1, chunk_frames, 40] INT8 spectrogram chunks."""
@@ -722,3 +726,95 @@ class VP6MicroWakeWord:
     def process_pcm(self, pcm16_bytes: bytes) -> list[dict[str, float | int]]:
         """Consume arbitrary 16 kHz mono s16le PCM and return per-chunk inference results."""
         return [self.infer_feature_chunk(ch) for ch in self.extract_feature_chunks(pcm16_bytes)]
+
+
+class VP6FusedMicroWakeWord:
+    """Executes multiple streaming VP6MicroWakeWord graphs in ONE EXEC_GRAPH RPMsg call."""
+
+    def __init__(self, models: list[VP6MicroWakeWord]) -> None:
+        if len(models) != 2:
+            raise ValueError("VP6FusedMicroWakeWord expects exactly 2 models (mww, neural_vad)")
+        primary, secondary = models
+        if primary.apu is not secondary.apu:
+            raise ValueError("Models must share the same MTKAPU handle")
+        if primary.core != secondary.core:
+            raise ValueError("Models must target the same VP6 core")
+        if primary.chunk_frames != secondary.chunk_frames:
+            raise ValueError("Models must share the same chunk_frames")
+
+        self.models = (primary, secondary)
+        self.apu = primary.apu
+        self.core = primary.core
+        self.chunk_frames = primary.chunk_frames
+        self.in_bytes = self.chunk_frames * MicroFrontend.CHANNELS
+
+        # da[1..4]=mww (weights,state,act0,act1), da[5..8]=nvad (weights,state,act0,act1),
+        # da[9]=shared input [1,3,40], da[10]=packed logits [q_mww, q_nvad]
+        in_bo_idx = 9
+        out_bo_idx = 10
+        self.shared_in_bo = self.apu.alloc_bo(max(64, self.in_bytes))
+        self.out_bo = self.apu.alloc_bo(64)
+        self.data_bos = [
+            primary.weights_bo,
+            primary.state_bo,
+            primary.act_bos[0],
+            primary.act_bos[1],
+            secondary.weights_bo,
+            secondary.state_bo,
+            secondary.act_bos[0],
+            secondary.act_bos[1],
+            self.shared_in_bo,
+            self.out_bo,
+        ]
+
+        step_sz = ctypes.sizeof(ApuGraphStep)
+        fused_buf = bytearray()
+        fused_count = 0
+        for m_idx, (mdl, bo_shift) in enumerate(((primary, 0), (secondary, 4))):
+            n_st = len(mdl._graph_steps)
+            if n_st == 0:
+                raise ValueError("Model has no compiled graph steps")
+            for s_idx, src_step in enumerate(mdl._graph_steps):
+                st = ApuGraphStep()
+                ctypes.memmove(ctypes.byref(st), ctypes.byref(src_step), step_sz)
+                # Step 0 reads raw spectrogram [1, 3, 40] from act_bos[0] (bo=3, off=0)
+                if s_idx == 0 and st.a_bo == 3 and st.a_off == 0:
+                    st.a_bo = in_bo_idx
+                    st.a_off = 0
+                elif 1 <= st.a_bo <= 4:
+                    st.a_bo += bo_shift
+                for field in ("b_bo", "c_bo", "bias_bo", "qparams_bo"):
+                    val = int(getattr(st, field))
+                    if 1 <= val <= 4:
+                        setattr(st, field, val + bo_shift)
+                if s_idx == n_st - 1:
+                    st.c_bo = out_bo_idx
+                    st.c_off = m_idx * 4
+                fused_buf.extend(ctypes.string_at(ctypes.byref(st), step_sz))
+                fused_count += 1
+
+        self.num_steps = fused_count
+        self.steps_bo = self.apu.alloc_bo(len(fused_buf))
+        self.steps_bo.write(bytes(fused_buf))
+
+    def infer_pair(self, feat_3x40_i8: bytes) -> tuple[dict[str, float | int], dict[str, float | int]]:
+        """Execute both models on the same [1, 3, 40] INT8 feature chunk in 1 RPMsg round-trip."""
+        if len(feat_3x40_i8) != self.in_bytes:
+            raise ValueError(f"Expected {self.in_bytes} bytes, got {len(feat_3x40_i8)}")
+        self.shared_in_bo.write(feat_3x40_i8)
+        t0 = time.monotonic()
+        cyc = self.apu.exec_graph(self.steps_bo, self.num_steps, self.data_bos, core=self.core)
+        raw = self.out_bo.read(8)
+        q_mww = struct.unpack_from("<b", raw, 0)[0]
+        q_nvad = struct.unpack_from("<b", raw, 4)[0]
+        total_ms = (time.monotonic() - t0) * 1000.0
+        primary, secondary = self.models
+        return (
+            primary._record_logit(q_mww, int(cyc), total_ms),
+            secondary._record_logit(q_nvad, int(cyc), total_ms),
+        )
+
+    def close(self) -> None:
+        self.shared_in_bo.close()
+        self.out_bo.close()
+        self.steps_bo.close()

@@ -47,9 +47,11 @@ try:
         DEFAULT_CONFIG_PATH as MWW_CONFIG_PATH,
         DEFAULT_FE_LIB_PATH as MWW_FE_LIB_PATH,
         DEFAULT_MODEL_PATH as MWW_MODEL_PATH,
+        VP6FusedMicroWakeWord,
         VP6MicroWakeWord,
     )
 except Exception:
+    VP6FusedMicroWakeWord = None  # type: ignore[misc,assignment]
     VP6MicroWakeWord = None  # type: ignore[misc,assignment]
     MWW_MODEL_PATH = Path("/opt/mtk-apu/models/alexa.tflite")
     MWW_CONFIG_PATH = Path("/opt/mtk-apu/models/alexa.json")
@@ -435,6 +437,7 @@ class WyomingVADProxyServer:
         self.vad: Optional[VP6AudioVAD] = None
         self.mww: Optional[object] = None
         self.neural_vad: Optional[object] = None
+        self.fused_mww: Optional[object] = None
         self.vad_backend = "dft_vad"
         self.mode = "initializing"
         self._last_vad_err_log = 0.0
@@ -546,7 +549,17 @@ class WyomingVADProxyServer:
                                 own_frontend=False,
                             )
                             self.vad_backend = "neural_vad"
+                            if VP6FusedMicroWakeWord is not None:
+                                try:
+                                    self.fused_mww = VP6FusedMicroWakeWord([self.mww, self.neural_vad])
+                                except Exception as fuse_exc:
+                                    self.fused_mww = None
+                                    LOG.warning(
+                                        "VP6 Core %d graph fusion failed (%s); running sequential EXEC_GRAPH",
+                                        self.args.core, fuse_exc,
+                                    )
                         except Exception as nvad_exc:
+                            self.fused_mww = None
                             self.neural_vad = None
                             self.vad_backend = "dft_vad"
                             LOG.warning(
@@ -567,7 +580,7 @@ class WyomingVADProxyServer:
                     self.vp6_recoveries += 1
                 self._vad_was_lost = False
                 LOG.info(
-                    "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_backend=%s, vad_min=%.2f, vad_bypass=%.3f)",
+                    "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_backend=%s, fused=%s, vad_min=%.2f, vad_bypass=%.3f)",
                     self.args.core,
                     self.mww.wake_word,
                     self.mww_settings["preset"],
@@ -575,11 +588,13 @@ class WyomingVADProxyServer:
                     self.mww.sliding_window_size,
                     bool(self.mww_settings["vad_gate"]) and (self.neural_vad is not None or self.vad is not None),
                     self.vad_backend,
+                    self.fused_mww is not None,
                     float(self.mww_settings["vad_min_score"]),
                     float(self.mww_settings["vad_bypass_prob"]),
                 )
                 return True
             except Exception as exc:
+                self.fused_mww = None
                 self.neural_vad = None
                 self.vad_backend = "dft_vad"
                 self.vad = None
@@ -614,6 +629,12 @@ class WyomingVADProxyServer:
             return False
 
     def _drop_engine_sync(self, reason: str) -> None:
+        if self.fused_mww is not None:
+            try:
+                self.fused_mww.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self.fused_mww = None
         if self.neural_vad is not None:
             try:
                 self.neural_vad.close()  # type: ignore[attr-defined]
@@ -709,6 +730,8 @@ class WyomingVADProxyServer:
             "vad_score": round(self.last_vad_score, 3),
             "vad_gate": vad_gate,
             "vad_backend": self.vad_backend,
+            "graph_fused": self.fused_mww is not None,
+            "fused_steps": int(getattr(self.fused_mww, "num_steps", 0)) if self.fused_mww is not None else 0,
             "neural_vad_prob": round(self.last_neural_vad_prob, 4),
             "neural_vad_avg_prob": round(self.last_neural_vad_avg_prob, 4),
             "neural_vad_ms": round(self.last_neural_vad_ms, 2),
@@ -785,6 +808,8 @@ class WyomingVADProxyServer:
                 and not getattr(self.args, "no_mww_vad_gate", False)
             ),
             "vad_backend": self.vad_backend,
+            "graph_fused": self.fused_mww is not None,
+            "fused_steps": int(getattr(self.fused_mww, "num_steps", 0)) if self.fused_mww is not None else 0,
             "neural_vad_prob": round(self.last_neural_vad_prob, 4),
             "mode": self.mode,
             "detections": self.detections,
@@ -1067,8 +1092,33 @@ class WyomingVADProxyServer:
                             n_res = []
                             nvad_err: Optional[str] = None
                             for ch in feats:
-                                m_res.append(cur_mww.infer_feature_chunk(ch))  # type: ignore[attr-defined]
+                                cur_fused = self.fused_mww
                                 cur_nvad = self.neural_vad
+                                if (
+                                    cur_fused is not None
+                                    and cur_nvad is not None
+                                    and self.vad_backend == "neural_vad"
+                                    and bool(self.mww_settings["vad_gate"])
+                                ):
+                                    try:
+                                        mr, nr = cur_fused.infer_pair(ch)  # type: ignore[attr-defined]
+                                        m_res.append(mr)
+                                        n_res.append(nr)
+                                        continue
+                                    except Exception as exc_f:
+                                        nvad_err = f"fused:{exc_f}"
+                                        try:
+                                            cur_fused.close()  # type: ignore[attr-defined]
+                                        except Exception:
+                                            pass
+                                        self.fused_mww = None
+                                        try:
+                                            cur_nvad.close()  # type: ignore[attr-defined]
+                                        except Exception:
+                                            pass
+                                        self.neural_vad = None
+                                        self.vad_backend = "dft_vad"
+                                m_res.append(cur_mww.infer_feature_chunk(ch))  # type: ignore[attr-defined]
                                 if (
                                     cur_nvad is not None
                                     and self.vad_backend == "neural_vad"
@@ -1098,24 +1148,40 @@ class WyomingVADProxyServer:
                             self.last_prob = float(last_r["prob"])
                             self.last_avg_prob = float(last_r["avg_prob"])
                             self.last_score = self.last_avg_prob
-                            self.last_mww_cycles = int(last_r["cycles"])
-                            self.last_mww_ms = float(last_r["vp6_ms"])
-                            nvad_cyc = 0
-                            nvad_ms = 0.0
-                            if nvad_res:
+                            is_fused = self.fused_mww is not None and bool(nvad_res)
+                            if is_fused:
                                 last_nv = nvad_res[-1]
                                 self.last_neural_vad_prob = float(last_nv["prob"])
                                 self.last_neural_vad_avg_prob = float(last_nv["avg_prob"])
-                                nvad_cyc = int(last_nv["cycles"])
-                                nvad_ms = float(last_nv["vp6_ms"])
+                                self.last_mww_cycles = 0
+                                self.last_mww_ms = 0.0
+                                self.last_neural_vad_cycles = 0
+                                self.last_neural_vad_ms = 0.0
+                                self.last_cycles = int(last_r["cycles"])
+                                self._record_vp6_ms(float(last_r["vp6_ms"]))
                                 self.last_vad_score = max(self.last_neural_vad_prob, self.last_neural_vad_avg_prob)
                                 if now > vad_peak_until or self.last_vad_score >= vad_peak_score:
                                     vad_peak_score = self.last_vad_score
                                     vad_peak_until = now + 0.45
-                            self.last_neural_vad_cycles = nvad_cyc
-                            self.last_neural_vad_ms = nvad_ms
-                            self.last_cycles = self.last_mww_cycles + nvad_cyc
-                            self._record_vp6_ms(self.last_mww_ms + nvad_ms)
+                            else:
+                                self.last_mww_cycles = int(last_r["cycles"])
+                                self.last_mww_ms = float(last_r["vp6_ms"])
+                                nvad_cyc = 0
+                                nvad_ms = 0.0
+                                if nvad_res:
+                                    last_nv = nvad_res[-1]
+                                    self.last_neural_vad_prob = float(last_nv["prob"])
+                                    self.last_neural_vad_avg_prob = float(last_nv["avg_prob"])
+                                    nvad_cyc = int(last_nv["cycles"])
+                                    nvad_ms = float(last_nv["vp6_ms"])
+                                    self.last_vad_score = max(self.last_neural_vad_prob, self.last_neural_vad_avg_prob)
+                                    if now > vad_peak_until or self.last_vad_score >= vad_peak_score:
+                                        vad_peak_score = self.last_vad_score
+                                        vad_peak_until = now + 0.45
+                                self.last_neural_vad_cycles = nvad_cyc
+                                self.last_neural_vad_ms = nvad_ms
+                                self.last_cycles = self.last_mww_cycles + nvad_cyc
+                                self._record_vp6_ms(self.last_mww_ms + nvad_ms)
                             det_hit = any(r["detected"] for r in chunk_res)
                             using_nvad = self.neural_vad is not None and self.vad_backend == "neural_vad"
                             vad_gate_on = bool(self.mww_settings["vad_gate"]) and (
@@ -1417,6 +1483,9 @@ class WyomingVADProxyServer:
             except asyncio.CancelledError:
                 pass
             async with self.vad_lock:
+                if self.fused_mww is not None:
+                    self.fused_mww.close()  # type: ignore[attr-defined]
+                    self.fused_mww = None
                 if self.neural_vad is not None:
                     self.neural_vad.close()  # type: ignore[attr-defined]
                     self.neural_vad = None
@@ -1489,6 +1558,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if proxy.fused_mww is not None:
+            proxy.fused_mww.close()  # type: ignore[attr-defined]
         if proxy.neural_vad is not None:
             proxy.neural_vad.close()  # type: ignore[attr-defined]
         if proxy.vad is not None:
