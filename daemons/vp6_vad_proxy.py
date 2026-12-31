@@ -59,6 +59,7 @@ except Exception:
 
 VAD_MODEL_PATH = MWW_MODEL_PATH.with_name("vad.tflite")
 VAD_CONFIG_PATH = MWW_CONFIG_PATH.with_name("vad.json")
+DEFAULT_MWW_RUNTIME_CONFIG_PATH = Path.home() / ".config" / "kukui-display" / "vp6-mww-config.json"
 
 try:
     from structured_log import configure_logging
@@ -433,6 +434,14 @@ class WyomingVADProxyServer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.mww_settings = resolve_mww_sensitivity_settings(args)
+        self.mww_runtime_config_path = Path(
+            getattr(args, "mww_runtime_config", None)
+            or os.environ.get("VP6_MWW_RUNTIME_CONFIG")
+            or DEFAULT_MWW_RUNTIME_CONFIG_PATH
+        )
+        self._mww_cfg_mtime_ns = -1
+        self._last_mww_cfg_check = 0.0
+        self.mww_config_source = "preset"
         self.vad_lock = asyncio.Lock()
         self.vad: Optional[VP6AudioVAD] = None
         self.mww: Optional[object] = None
@@ -576,6 +585,7 @@ class WyomingVADProxyServer:
                     self.vad_backend = "dft_vad"
                 self.mode = "native_mww"
                 self.gate_state = STATE_NATIVE_MWW
+                self._maybe_reload_mww_config(force=True)
                 if self._vad_was_lost:
                     self.vp6_recoveries += 1
                 self._vad_was_lost = False
@@ -703,6 +713,107 @@ class WyomingVADProxyServer:
         idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
         return round(ordered[idx], 2)
 
+    def _apply_mww_runtime_config(self, payload: dict[str, object]) -> list[str]:
+        """Validate and hot-apply VP6 Core 0 wake/VAD runtime config without restart."""
+        changed: list[str] = []
+
+        def _fval(key: str, lo: float, hi: float) -> Optional[float]:
+            raw = payload.get(key)
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(v):
+                return None
+            return max(lo, min(hi, v))
+
+        cutoff = _fval("cutoff", 0.10, 0.99)
+        if cutoff is not None and abs(cutoff - float(self.mww_settings["cutoff"])) > 1e-6:
+            self.mww_settings["cutoff"] = round(cutoff, 4)
+            if self.mww is not None:
+                self.mww.probability_cutoff = float(self.mww_settings["cutoff"])  # type: ignore[attr-defined]
+            changed.append(f"cutoff={self.mww_settings['cutoff']}")
+
+        raw_win = payload.get("window")
+        if raw_win is not None and not isinstance(raw_win, bool):
+            try:
+                win = max(1, min(20, int(raw_win)))
+                if win != int(self.mww_settings["window"]):
+                    self.mww_settings["window"] = win
+                    if self.mww is not None:
+                        self.mww.sliding_window_size = win  # type: ignore[attr-defined]
+                        prev_q = getattr(self.mww, "_prob_window", None)
+                        if prev_q is not None:
+                            self.mww._prob_window = deque(prev_q, maxlen=win)  # type: ignore[attr-defined]
+                    changed.append(f"window={win}")
+            except (TypeError, ValueError):
+                pass
+
+        cooldown = _fval("cooldown_s", 0.1, 30.0)
+        if cooldown is not None and abs(cooldown - float(self.args.cooldown_s)) > 1e-6:
+            self.args.cooldown_s = round(cooldown, 3)
+            changed.append(f"cooldown_s={self.args.cooldown_s}")
+
+        vmin = _fval("vad_min_score", 0.0, 0.99)
+        if vmin is not None and abs(vmin - float(self.mww_settings["vad_min_score"])) > 1e-6:
+            self.mww_settings["vad_min_score"] = round(vmin, 4)
+            changed.append(f"vad_min_score={self.mww_settings['vad_min_score']}")
+
+        vbyp = _fval("vad_bypass_prob", 0.0, 1.0)
+        if vbyp is not None and abs(vbyp - float(self.mww_settings["vad_bypass_prob"])) > 1e-6:
+            self.mww_settings["vad_bypass_prob"] = round(vbyp, 4)
+            changed.append(f"vad_bypass_prob={self.mww_settings['vad_bypass_prob']}")
+
+        if isinstance(payload.get("vad_gate"), bool):
+            vg = bool(payload["vad_gate"])
+            if vg != bool(self.mww_settings["vad_gate"]):
+                self.mww_settings["vad_gate"] = vg
+                changed.append(f"vad_gate={vg}")
+
+        raw_backend = payload.get("vad_backend")
+        if isinstance(raw_backend, str):
+            rb = raw_backend.strip().lower()
+            if rb in ("neural_vad", "dft_vad"):
+                target_b = rb if (rb == "dft_vad" or self.neural_vad is not None) else "dft_vad"
+                if target_b != self.vad_backend:
+                    self.vad_backend = target_b
+                    changed.append(f"vad_backend={target_b}")
+        return changed
+
+    def _maybe_reload_mww_config(self, *, force: bool = False) -> bool:
+        """Hot-reload vp6-mww-config.json when its mtime advances (checked <= 1 Hz)."""
+        now = time.monotonic()
+        if not force and (now - self._last_mww_cfg_check) < 1.0:
+            return False
+        self._last_mww_cfg_check = now
+        cfg_path = self.mww_runtime_config_path
+        try:
+            st = cfg_path.stat()
+        except OSError:
+            return False
+        if not force and st.st_mtime_ns == self._mww_cfg_mtime_ns:
+            return False
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            LOG.warning("Ignoring invalid %s (%s)", cfg_path, exc)
+            return False
+        if not isinstance(data, dict):
+            return False
+        self._mww_cfg_mtime_ns = st.st_mtime_ns
+        self.mww_config_source = "file"
+        changed = self._apply_mww_runtime_config(data)
+        if changed:
+            LOG.info(
+                "Hot-reloaded VP6 Core 0 config %s: %s",
+                cfg_path, ", ".join(changed),
+                extra={"event": "vp6_mww_config_reloaded"},
+            )
+            return True
+        return False
+
     def _record_vp6_ms(self, vp6_ms: float) -> None:
         self.last_vp6_ms = vp6_ms
         if vp6_ms >= 0.0 and math.isfinite(vp6_ms):
@@ -730,6 +841,12 @@ class WyomingVADProxyServer:
             "vad_score": round(self.last_vad_score, 3),
             "vad_gate": vad_gate,
             "vad_backend": self.vad_backend,
+            "mww_config_source": getattr(self, "mww_config_source", "preset"),
+            "mww_cutoff": round(float(getattr(self, "mww_settings", {}).get("cutoff", 0.0)), 4),
+            "mww_window": int(getattr(self, "mww_settings", {}).get("window", 0)),
+            "mww_cooldown_s": round(float(getattr(self.args, "cooldown_s", 0.0)), 3),
+            "vad_min_score": round(float(getattr(self, "mww_settings", {}).get("vad_min_score", 0.0)), 4),
+            "vad_bypass_prob": round(float(getattr(self, "mww_settings", {}).get("vad_bypass_prob", 0.0)), 4),
             "graph_fused": self.fused_mww is not None,
             "fused_steps": int(getattr(self.fused_mww, "num_steps", 0)) if self.fused_mww is not None else 0,
             "neural_vad_prob": round(self.last_neural_vad_prob, 4),
@@ -808,6 +925,12 @@ class WyomingVADProxyServer:
                 and not getattr(self.args, "no_mww_vad_gate", False)
             ),
             "vad_backend": self.vad_backend,
+            "mww_config_source": getattr(self, "mww_config_source", "preset"),
+            "mww_cutoff": round(float(getattr(self, "mww_settings", {}).get("cutoff", 0.0)), 4),
+            "mww_window": int(getattr(self, "mww_settings", {}).get("window", 0)),
+            "mww_cooldown_s": round(float(getattr(self.args, "cooldown_s", 0.0)), 3),
+            "vad_min_score": round(float(getattr(self, "mww_settings", {}).get("vad_min_score", 0.0)), 4),
+            "vad_bypass_prob": round(float(getattr(self, "mww_settings", {}).get("vad_bypass_prob", 0.0)), 4),
             "graph_fused": self.fused_mww is not None,
             "fused_steps": int(getattr(self.fused_mww, "num_steps", 0)) if self.fused_mww is not None else 0,
             "neural_vad_prob": round(self.last_neural_vad_prob, 4),
@@ -1078,6 +1201,8 @@ class WyomingVADProxyServer:
 
                 # Native VP6 Core 0 microWakeWord path
                 if streaming_native and self.mww is not None and stream_rate == 16000 and stream_width == 2 and stream_channels == 1:
+                    if self._maybe_reload_mww_config():
+                        self._schedule_telemetry(force=True)
                     self.last_rms = _pcm16_rms(payload)
                     mww_pcm_ring.extend(payload)
                     if len(mww_pcm_ring) > mww_ring_max:
@@ -1513,6 +1638,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--vad-model", default=str(VAD_MODEL_PATH))
     p.add_argument("--vad-config", default=str(VAD_CONFIG_PATH))
+    p.add_argument(
+        "--mww-runtime-config",
+        default=None,
+        help="Hot-reloaded JSON SSOT for Core 0 wake/VAD params (default: ~/.config/kukui-display/vp6-mww-config.json)",
+    )
     p.add_argument("--cooldown-s", type=float, default=1.5)
     p.add_argument(
         "--mww-sensitivity",

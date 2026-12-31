@@ -815,7 +815,9 @@ def test_vad_proxy_observability_metrics() -> None:
     from vp6_vad_proxy import WyomingVADProxyServer
 
     proxy = object.__new__(WyomingVADProxyServer)
-    proxy.args = SimpleNamespace(no_mww_vad_gate=False)
+    proxy.args = SimpleNamespace(no_mww_vad_gate=False, cooldown_s=1.5)
+    proxy.mww_settings = {"cutoff": 0.84, "window": 5, "vad_min_score": 0.20, "vad_bypass_prob": 0.90, "vad_gate": True}
+    proxy.mww_config_source = "file"
     proxy.vad = object()
     proxy.neural_vad = object()
     proxy.fused_mww = None
@@ -1131,6 +1133,63 @@ def test_fused_mww_graph_bo_remapping() -> None:
     print(f"  [PASS] Fused alexa+vad graph ({fused.num_steps} steps, 10 BOs, 1 RPMsg) OK")
 
 
+def test_mww_runtime_config_hot_reload() -> None:
+    """Verify vp6-mww-config.json hot-reloads with bounds checking and zero restart."""
+    from collections import deque
+    import json
+    from pathlib import Path
+    import tempfile
+    from types import SimpleNamespace
+
+    from vp6_vad_proxy import WyomingVADProxyServer
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "vp6-mww-config.json"
+        cfg_path.write_text(
+            json.dumps({
+                "cutoff": 0.87,
+                "window": 6,
+                "cooldown_s": 2.0,
+                "vad_min_score": 0.25,
+                "vad_bypass_prob": 0.92,
+                "vad_backend": "dft_vad",
+            }),
+            encoding="utf-8",
+        )
+        p = object.__new__(WyomingVADProxyServer)
+        p.args = SimpleNamespace(cooldown_s=1.5)
+        p.mww_settings = {
+            "cutoff": 0.84,
+            "window": 5,
+            "vad_min_score": 0.20,
+            "vad_bypass_prob": 0.90,
+            "vad_gate": True,
+        }
+        p.mww = SimpleNamespace(probability_cutoff=0.84, sliding_window_size=5, _prob_window=deque([0.1, 0.2, 0.3], maxlen=5))
+        p.neural_vad = object()
+        p.vad_backend = "neural_vad"
+        p.mww_runtime_config_path = cfg_path
+        p._mww_cfg_mtime_ns = -1
+        p._last_mww_cfg_check = 0.0
+        p.mww_config_source = "preset"
+
+        assert p._maybe_reload_mww_config(force=True) is True
+        assert p.mww_config_source == "file"
+        assert p.mww.probability_cutoff == 0.87
+        assert p.mww.sliding_window_size == 6 and p.mww._prob_window.maxlen == 6
+        assert list(p.mww._prob_window) == [0.1, 0.2, 0.3]
+        assert p.args.cooldown_s == 2.0
+        assert p.mww_settings["vad_min_score"] == 0.25
+        assert p.mww_settings["vad_bypass_prob"] == 0.92
+        assert p.vad_backend == "dft_vad"
+        # Same mtime -> no-op
+        assert p._maybe_reload_mww_config(force=False) is False
+        # Out-of-bounds value is clamped safely
+        p._apply_mww_runtime_config({"cutoff": 5.0, "window": 0, "vad_backend": "neural_vad"})
+        assert p.mww.probability_cutoff == 0.99 and p.mww.sliding_window_size == 1 and p.vad_backend == "neural_vad"
+    print("  [PASS] vp6-mww-config.json hot-reload & clamping OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
@@ -1141,6 +1200,7 @@ if __name__ == "__main__":
     test_ensure_camera_media_pipeline()
     test_neural_vad_graph_and_shared_apu()
     test_fused_mww_graph_bo_remapping()
+    test_mww_runtime_config_hot_reload()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()
