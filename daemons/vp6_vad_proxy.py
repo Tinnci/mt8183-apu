@@ -21,8 +21,15 @@ import signal
 import sys
 import time
 from typing import Optional
+import uuid
 
 from mqtt_lite import MQTTLiteClient, publish_ha_discovery
+
+try:
+    from structured_log import new_corr_id
+except ImportError:  # pragma: no cover
+    def new_corr_id() -> str:
+        return uuid.uuid4().hex[:8]
 
 APU_PATHS = [
     Path(__file__).resolve().parent,
@@ -449,12 +456,14 @@ class WyomingVADProxyServer:
         self.vp6_errors = 0
         self.vp6_recoveries = 0
         self.last_detection_ts = 0.0
+        self.last_detection_corr_id = ""
         self.last_detection_name = ""
         self.last_detection_prob = 0.0
         self.last_detection_vad_score = 0.0
         self.last_detection_rms = 0.0
         self.last_detection_vp6_ms = 0.0
         self.last_veto_ts = 0.0
+        self.last_veto_corr_id = ""
         self.last_veto_prob = 0.0
         self.last_veto_vad_score = 0.0
         self.last_veto_rms = 0.0
@@ -659,12 +668,14 @@ class WyomingVADProxyServer:
             "chunks_per_sec": round(self._last_chunks_per_sec, 1),
             "uptime_s": round(max(0.0, now - self._started_mono), 1),
             "last_detection_ts": round(self.last_detection_ts, 3),
+            "last_detection_corr_id": self.last_detection_corr_id,
             "last_detection_name": self.last_detection_name,
             "last_detection_prob": round(self.last_detection_prob, 4),
             "last_detection_vad_score": round(self.last_detection_vad_score, 3),
             "last_detection_rms": round(self.last_detection_rms, 1),
             "last_detection_vp6_ms": round(self.last_detection_vp6_ms, 2),
             "last_veto_ts": round(self.last_veto_ts, 3),
+            "last_veto_corr_id": self.last_veto_corr_id,
             "last_veto_prob": round(self.last_veto_prob, 4),
             "last_veto_vad_score": round(self.last_veto_vad_score, 3),
             "last_veto_rms": round(self.last_veto_rms, 1),
@@ -713,9 +724,11 @@ class WyomingVADProxyServer:
             "vp6_errors": self.vp6_errors,
             "vp6_ms_p95": self._percentile(list(self._vp6_ms_samples), 95.0),
             "last_detection_ts": round(self.last_detection_ts, 3),
+            "last_detection_corr_id": self.last_detection_corr_id,
             "last_detection_prob": round(self.last_detection_prob, 4),
             "last_detection_vad_score": round(self.last_detection_vad_score, 3),
             "last_veto_ts": round(self.last_veto_ts, 3),
+            "last_veto_corr_id": self.last_veto_corr_id,
             "updated_ts": round(time.time(), 3),
         }
         tmp = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
@@ -809,7 +822,23 @@ class WyomingVADProxyServer:
                             break
                         hdr, line, data, payload = frame
                         if hdr.get("type") == "detection":
-                            LOG.info("Upstream wakeword DETECTION: %s", hdr.get("data"))
+                            det_data = dict(hdr.get("data") or {})
+                            det_corr = str(det_data.get("corr_id") or "") or new_corr_id()
+                            det_data["corr_id"] = det_corr
+                            self.detections += 1
+                            self.last_detection_ts = time.time()
+                            self.last_detection_corr_id = det_corr
+                            self.last_detection_name = str(det_data.get("name") or "")
+                            self._write_vad_snapshot()
+                            LOG.info(
+                                "Upstream wakeword DETECTION: %s",
+                                det_data,
+                                extra={"event": "vp6_upstream_detection", "corr_id": det_corr},
+                            )
+                            client_w.write(_encode_wyoming_frame("detection", det_data))
+                            await client_w.drain()
+                            self._schedule_telemetry(force=True)
+                            continue
                         client_w.write(line + data + payload)
                         await client_w.drain()
                 except (asyncio.IncompleteReadError, ConnectionError, OSError):
@@ -998,7 +1027,9 @@ class WyomingVADProxyServer:
                                         bypass_prob=float(self.mww_settings["vad_bypass_prob"]),
                                     ):
                                         self.vetoed_detections += 1
+                                        veto_corr = new_corr_id()
                                         self.last_veto_ts = time.time()
+                                        self.last_veto_corr_id = veto_corr
                                         self.last_veto_prob = self.last_avg_prob
                                         self.last_veto_vad_score = self.last_vad_score
                                         self.last_veto_rms = self.last_rms
@@ -1006,8 +1037,9 @@ class WyomingVADProxyServer:
                                         det_name = last_detect_names[0] if last_detect_names else "alexa"
                                         LOG.info(
                                             "VP6 Core %d MWW DETECTION VETOED by formant VAD '%s' "
-                                            "(avg_prob=%.4f, vad_score=%.3f, rms=%.1f)",
-                                            self.args.core, det_name, self.last_avg_prob, self.last_vad_score, self.last_rms,
+                                            "(corr_id=%s, avg_prob=%.4f, vad_score=%.3f, rms=%.1f)",
+                                            self.args.core, det_name, veto_corr, self.last_avg_prob, self.last_vad_score, self.last_rms,
+                                            extra={"event": "vp6_detection_vetoed", "corr_id": veto_corr},
                                         )
                                         async with self.vad_lock:
                                             if self.mww is not None:
@@ -1019,17 +1051,23 @@ class WyomingVADProxyServer:
                                 self._detect_active_until = now + self.args.hangover_s
                                 ts_ns = time.monotonic_ns()
                                 det_name = last_detect_names[0] if last_detect_names else "alexa"
+                                det_corr = new_corr_id()
                                 self.last_detection_ts = time.time()
+                                self.last_detection_corr_id = det_corr
                                 self.last_detection_name = det_name
                                 self.last_detection_prob = self.last_avg_prob
                                 self.last_detection_vad_score = self.last_vad_score
                                 self.last_detection_rms = self.last_rms
                                 self.last_detection_vp6_ms = self.last_vp6_ms
+                                # Flush vp6-vad.json before emitting detection frame so downstream
+                                # wyoming_log_wrapper picks up the exact same corr_id with no race.
+                                self._write_vad_snapshot()
                                 LOG.info(
-                                    "VP6 Core %d NATIVE DETECTION '%s' (avg_prob=%.4f, vad_score=%.3f, vp6=%.2f ms)",
-                                    self.args.core, det_name, self.last_avg_prob, self.last_vad_score, self.last_vp6_ms,
+                                    "VP6 Core %d NATIVE DETECTION '%s' (corr_id=%s, avg_prob=%.4f, vad_score=%.3f, vp6=%.2f ms)",
+                                    self.args.core, det_name, det_corr, self.last_avg_prob, self.last_vad_score, self.last_vp6_ms,
+                                    extra={"event": "vp6_native_detection", "corr_id": det_corr},
                                 )
-                                client_w.write(_encode_wyoming_frame("detection", {"name": det_name, "timestamp": ts_ns}))
+                                client_w.write(_encode_wyoming_frame("detection", {"name": det_name, "timestamp": ts_ns, "corr_id": det_corr}))
                                 await client_w.drain()
                                 async with self.vad_lock:
                                     if self.mww is not None:

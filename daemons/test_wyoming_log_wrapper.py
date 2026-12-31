@@ -258,12 +258,69 @@ def test_no_text_recognized_json_maps_to_no_input() -> None:
     assert p2["phase"] == "error"
 
 
+def test_vp6_corr_id_adoption_and_expiry() -> None:
+    import json
+    import tempfile
+    import time
+    from pathlib import Path
+
+    from wyoming_log_wrapper import _InprocHookDispatcher
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rt = Path(tmp)
+        old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = tmp
+        try:
+            async def _noop(*_a, **_kw):
+                return None
+
+            disp = _InprocHookDispatcher(logging.getLogger("test"), _noop)
+            snap = rt / "vp6-vad.json"
+
+            # 1. Fresh VP6 detection corr_id is adopted once on wake listening
+            snap.write_text(
+                json.dumps({"last_detection_corr_id": "vp6abc12", "last_detection_ts": time.time()}),
+                encoding="utf-8",
+            )
+            assert disp._resolve_corr_id("listening", capture_reason="wake") == "vp6abc12"
+            assert disp._corr_path.read_text(encoding="utf-8") == "vp6abc12"
+            # Non-listening phase reuses active turn corr_id
+            assert disp._resolve_corr_id("transcript") == "vp6abc12"
+
+            # 2. Second wake does not reuse already-consumed ID
+            second = disp._resolve_corr_id("listening", capture_reason="wake")
+            assert second != "vp6abc12" and len(second) == 8
+
+            # 3. follow_up does not consume a fresh VP6 wake ID
+            snap.write_text(
+                json.dumps({"last_detection_corr_id": "vp6def34", "last_detection_ts": time.time()}),
+                encoding="utf-8",
+            )
+            fu = disp._resolve_corr_id("listening", capture_reason="follow_up")
+            assert fu != "vp6def34"
+            assert disp._resolve_corr_id("listening", capture_reason="wake") == "vp6def34"
+
+            # 4. Expired detection (>15s) is ignored
+            snap.write_text(
+                json.dumps({"last_detection_corr_id": "vp6old99", "last_detection_ts": time.time() - 30.0}),
+                encoding="utf-8",
+            )
+            expired = disp._resolve_corr_id("listening", capture_reason="wake")
+            assert expired != "vp6old99" and len(expired) == 8
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_xdg
+
+
 def main() -> None:
     test_pcm_level_and_audio_env()
     test_capture_monitor_preroll_rms_and_nospeech()
     test_uds_client_and_inproc_snd_playback_and_abort()
     test_disconnect_grace_timer()
     test_no_text_recognized_json_maps_to_no_input()
+    test_vp6_corr_id_adoption_and_expiry()
     print("ALL WYOMING LOG WRAPPER TESTS PASSED!")
 
 

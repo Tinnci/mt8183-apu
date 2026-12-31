@@ -758,7 +758,10 @@ class _InprocHookDispatcher:
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._disconnect_grace_task: asyncio.Task[None] | None = None
         self._grace_seconds = float(os.environ.get("KUKUI_DISCONNECT_GRACE_SECONDS", "5.0"))
-        self._corr_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/10000")) / "kukui-display" / "voice-corr-id"
+        runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/10000"))
+        self._corr_path = runtime_dir / "kukui-display" / "voice-corr-id"
+        self._vp6_snap_path = runtime_dir / "vp6-vad.json"
+        self._last_vp6_corr_id: str = ""
 
     def _get_client(self) -> _AgentKeepAliveClient:
         if self._client is None:
@@ -768,10 +771,32 @@ class _InprocHookDispatcher:
     def _get_corr_id(self) -> str:
         return self._corr_id
 
-    def _resolve_corr_id(self, kind: str) -> str:
+    def _read_fresh_vp6_corr_id(self, *, max_age_s: float = 15.0) -> str:
+        """Adopt a fresh, unconsumed corr_id published by vp6_vad_proxy."""
+        try:
+            snap = json.loads(self._vp6_snap_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        cid = str(snap.get("last_detection_corr_id") or "").strip()
+        if not cid or cid == self._last_vp6_corr_id:
+            return ""
+        try:
+            det_ts = float(snap.get("last_detection_ts") or 0.0)
+        except (TypeError, ValueError):
+            return ""
+        if det_ts <= 0.0 or (time.time() - det_ts) > max_age_s:
+            return ""
+        self._last_vp6_corr_id = cid
+        return cid
+
+    def _resolve_corr_id(self, kind: str, *, capture_reason: str = "") -> str:
         if kind != "listening" and self._corr_id:
             return self._corr_id
-        cid = uuid.uuid4().hex[:8]
+        cid = ""
+        if kind == "listening" and capture_reason != "follow_up":
+            cid = self._read_fresh_vp6_corr_id()
+        if not cid:
+            cid = uuid.uuid4().hex[:8]
         self._corr_id = cid
         with contextlib.suppress(OSError):
             self._corr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -889,10 +914,13 @@ class _InprocHookDispatcher:
 
             payload = build_voice_event_payload(kind, text)
             payload["emitted_ns"] = str(time.monotonic_ns())
-            corr_id = self._resolve_corr_id(kind)
+            capture_reason = (
+                "follow_up" if kind == "listening" and text.strip() == "follow_up" else "wake"
+            )
+            corr_id = self._resolve_corr_id(kind, capture_reason=capture_reason)
             payload["corr_id"] = corr_id
             if kind == "listening":
-                payload["capture_reason"] = "follow_up" if text.strip() == "follow_up" else "wake"
+                payload["capture_reason"] = capture_reason
             if kind == "idle":
                 payload["reason"] = "wake_detector_ready"
 

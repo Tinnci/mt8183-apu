@@ -835,12 +835,14 @@ def test_vad_proxy_observability_metrics() -> None:
     proxy.vp6_errors = 1
     proxy.vp6_recoveries = 1
     proxy.last_detection_ts = 1000.5
+    proxy.last_detection_corr_id = "det01234"
     proxy.last_detection_name = "alexa"
     proxy.last_detection_prob = 0.9123
     proxy.last_detection_vad_score = 0.845
     proxy.last_detection_rms = 18.4
     proxy.last_detection_vp6_ms = 7.42
     proxy.last_veto_ts = 900.25
+    proxy.last_veto_corr_id = "veto5678"
     proxy.last_veto_prob = 0.7211
     proxy.last_veto_vad_score = 0.123
     proxy.last_veto_rms = 9.1
@@ -864,8 +866,10 @@ def test_vad_proxy_observability_metrics() -> None:
     assert attrs["vp6_errors"] == 1
     assert attrs["vp6_recoveries"] == 1
     assert attrs["last_detection_name"] == "alexa"
+    assert attrs["last_detection_corr_id"] == "det01234"
     assert attrs["last_detection_prob"] == 0.9123
     assert attrs["last_veto_ts"] == 900.25
+    assert attrs["last_veto_corr_id"] == "veto5678"
     assert attrs["chunks_per_sec"] > 0.0
     print("  [PASS] VP6 proxy observability metrics (percentiles/latch/rate/errors) OK")
 
