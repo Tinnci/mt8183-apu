@@ -445,6 +445,23 @@ class WyomingVADProxyServer:
         self.last_rms = 0.0
         self.last_cycles = 0
         self.last_vp6_ms = 0.0
+        self._vp6_ms_samples: deque[float] = deque(maxlen=256)
+        self.vp6_errors = 0
+        self.vp6_recoveries = 0
+        self.last_detection_ts = 0.0
+        self.last_detection_name = ""
+        self.last_detection_prob = 0.0
+        self.last_detection_vad_score = 0.0
+        self.last_detection_rms = 0.0
+        self.last_detection_vp6_ms = 0.0
+        self.last_veto_ts = 0.0
+        self.last_veto_prob = 0.0
+        self.last_veto_vad_score = 0.0
+        self.last_veto_rms = 0.0
+        self._started_mono = time.monotonic()
+        self._last_rate_mono = self._started_mono
+        self._last_rate_chunks = 0
+        self._last_chunks_per_sec = 0.0
         self.gate_state = STATE_PASSTHROUGH
         self.last_mqtt_pub = 0.0
         self.last_published_voice: Optional[str] = None
@@ -494,6 +511,8 @@ class WyomingVADProxyServer:
                         LOG.warning("VP6 Core %d shared formant VAD init failed (%s); running MWW un-gated", self.args.core, vad_exc)
                 self.mode = "native_mww"
                 self.gate_state = STATE_NATIVE_MWW
+                if self._vad_was_lost:
+                    self.vp6_recoveries += 1
                 self._vad_was_lost = False
                 LOG.info(
                     "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_min=%.2f, vad_bypass=%.3f)",
@@ -521,6 +540,7 @@ class WyomingVADProxyServer:
             self.vad = VP6AudioVAD(core=self.args.core)
             self.mode = "vad_proxy"
             if self._vad_was_lost:
+                self.vp6_recoveries += 1
                 LOG.info("Recovered VP6 Core %d Audio VAD", self.args.core)
             else:
                 LOG.info("Initialized VP6 Core %d Audio VAD", self.args.core)
@@ -552,6 +572,7 @@ class WyomingVADProxyServer:
                 pass
             self.mww = None
         self._vad_was_lost = True
+        self.vp6_errors += 1
         self.mode = "failover_proxy"
         self.gate_state = STATE_PASSTHROUGH
         self._last_vad_err_log = time.monotonic()
@@ -591,13 +612,33 @@ class WyomingVADProxyServer:
             },
         )
 
+    @staticmethod
+    def _percentile(samples: list[float], pct: float) -> float:
+        if not samples:
+            return 0.0
+        ordered = sorted(samples)
+        idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+        return round(ordered[idx], 2)
+
+    def _record_vp6_ms(self, vp6_ms: float) -> None:
+        self.last_vp6_ms = vp6_ms
+        if vp6_ms >= 0.0 and math.isfinite(vp6_ms):
+            self._vp6_ms_samples.append(vp6_ms)
+
     def _snapshot_telemetry(self) -> tuple[str, str, dict[str, float | int | str | bool]]:
         now = time.monotonic()
         voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
         vad_gate = bool(self.vad is not None and not getattr(self.args, "no_mww_vad_gate", False))
+        rate_dt = now - self._last_rate_mono
+        if rate_dt >= 1.0:
+            self._last_chunks_per_sec = (self.total_chunks - self._last_rate_chunks) / rate_dt
+            self._last_rate_mono = now
+            self._last_rate_chunks = self.total_chunks
+        samples = list(self._vp6_ms_samples)
         attrs: dict[str, float | int | str | bool] = {
             "mode": self.mode,
+            "forwarded_applicable": self.mode != "native_mww",
             "forwarded_pct": fwd_pct,
             "speech_score": round(self.last_score, 3),
             "vad_score": round(self.last_vad_score, 3),
@@ -606,9 +647,27 @@ class WyomingVADProxyServer:
             "avg_prob": round(self.last_avg_prob, 4),
             "detections": self.detections,
             "vetoed_detections": self.vetoed_detections,
+            "vp6_errors": self.vp6_errors,
+            "vp6_recoveries": self.vp6_recoveries,
             "rms": round(self.last_rms, 1),
             "vp6_cycles": self.last_cycles,
             "vp6_ms": round(self.last_vp6_ms, 2),
+            "vp6_ms_p50": self._percentile(samples, 50.0),
+            "vp6_ms_p95": self._percentile(samples, 95.0),
+            "vp6_ms_p99": self._percentile(samples, 99.0),
+            "vp6_ms_max": round(max(samples), 2) if samples else 0.0,
+            "chunks_per_sec": round(self._last_chunks_per_sec, 1),
+            "uptime_s": round(max(0.0, now - self._started_mono), 1),
+            "last_detection_ts": round(self.last_detection_ts, 3),
+            "last_detection_name": self.last_detection_name,
+            "last_detection_prob": round(self.last_detection_prob, 4),
+            "last_detection_vad_score": round(self.last_detection_vad_score, 3),
+            "last_detection_rms": round(self.last_detection_rms, 1),
+            "last_detection_vp6_ms": round(self.last_detection_vp6_ms, 2),
+            "last_veto_ts": round(self.last_veto_ts, 3),
+            "last_veto_prob": round(self.last_veto_prob, 4),
+            "last_veto_vad_score": round(self.last_veto_vad_score, 3),
+            "last_veto_rms": round(self.last_veto_rms, 1),
             "total_chunks": self.total_chunks,
             "forwarded_chunks": self.forwarded_chunks,
         }
@@ -651,6 +710,12 @@ class WyomingVADProxyServer:
             "mode": self.mode,
             "detections": self.detections,
             "vetoed_detections": self.vetoed_detections,
+            "vp6_errors": self.vp6_errors,
+            "vp6_ms_p95": self._percentile(list(self._vp6_ms_samples), 95.0),
+            "last_detection_ts": round(self.last_detection_ts, 3),
+            "last_detection_prob": round(self.last_detection_prob, 4),
+            "last_detection_vad_score": round(self.last_detection_vad_score, 3),
+            "last_veto_ts": round(self.last_veto_ts, 3),
             "updated_ts": round(time.time(), 3),
         }
         tmp = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
@@ -907,7 +972,7 @@ class WyomingVADProxyServer:
                             self.last_avg_prob = float(last_r["avg_prob"])
                             self.last_score = self.last_avg_prob
                             self.last_cycles = int(last_r["cycles"])
-                            self.last_vp6_ms = float(last_r["vp6_ms"])
+                            self._record_vp6_ms(float(last_r["vp6_ms"]))
                             det_hit = any(r["detected"] for r in chunk_res)
                             vad_gate_on = (
                                 self.vad is not None
@@ -933,6 +998,10 @@ class WyomingVADProxyServer:
                                         bypass_prob=float(self.mww_settings["vad_bypass_prob"]),
                                     ):
                                         self.vetoed_detections += 1
+                                        self.last_veto_ts = time.time()
+                                        self.last_veto_prob = self.last_avg_prob
+                                        self.last_veto_vad_score = self.last_vad_score
+                                        self.last_veto_rms = self.last_rms
                                         cooldown_until = now + min(0.5, self.args.cooldown_s)
                                         det_name = last_detect_names[0] if last_detect_names else "alexa"
                                         LOG.info(
@@ -950,6 +1019,12 @@ class WyomingVADProxyServer:
                                 self._detect_active_until = now + self.args.hangover_s
                                 ts_ns = time.monotonic_ns()
                                 det_name = last_detect_names[0] if last_detect_names else "alexa"
+                                self.last_detection_ts = time.time()
+                                self.last_detection_name = det_name
+                                self.last_detection_prob = self.last_avg_prob
+                                self.last_detection_vad_score = self.last_vad_score
+                                self.last_detection_rms = self.last_rms
+                                self.last_detection_vp6_ms = self.last_vp6_ms
                                 LOG.info(
                                     "VP6 Core %d NATIVE DETECTION '%s' (avg_prob=%.4f, vad_score=%.3f, vp6=%.2f ms)",
                                     self.args.core, det_name, self.last_avg_prob, self.last_vad_score, self.last_vp6_ms,
@@ -1042,7 +1117,7 @@ class WyomingVADProxyServer:
                         self.last_score = float(res["score"])
                         self.last_rms = float(res["rms"])
                         self.last_cycles = int(res["cycles"])
-                        self.last_vp6_ms = float(res["vp6_ms"])
+                        self._record_vp6_ms(float(res["vp6_ms"]))
                         if self.last_score >= self.args.threshold and self.last_rms >= self.args.min_rms:
                             vad_triggered = True
                     except Exception as exc:

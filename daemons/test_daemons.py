@@ -806,11 +806,76 @@ def test_fusion_and_vad_gate_policy() -> None:
     print("  [PASS] MWW formant veto + spatial depth fusion + static-BG EMA policy OK")
 
 
+def test_vad_proxy_observability_metrics() -> None:
+    """Verify rolling VP6 latency percentiles, latched events, and native_mww semantics."""
+    from collections import deque
+    from types import SimpleNamespace
+    import time
+
+    from vp6_vad_proxy import WyomingVADProxyServer
+
+    proxy = object.__new__(WyomingVADProxyServer)
+    proxy.args = SimpleNamespace(no_mww_vad_gate=False)
+    proxy.vad = object()
+    proxy.mode = "native_mww"
+    proxy.gate_state = "native_mww"
+    proxy._detect_active_until = 0.0
+    proxy.total_chunks = 200
+    proxy.forwarded_chunks = 0
+    proxy.detections = 2
+    proxy.vetoed_detections = 1
+    proxy.last_score = 0.0
+    proxy.last_vad_score = 0.0
+    proxy.last_prob = 0.0
+    proxy.last_avg_prob = 0.0
+    proxy.last_rms = 2.7
+    proxy.last_cycles = 683838
+    proxy.last_vp6_ms = 0.0
+    proxy._vp6_ms_samples = deque(maxlen=256)
+    proxy.vp6_errors = 1
+    proxy.vp6_recoveries = 1
+    proxy.last_detection_ts = 1000.5
+    proxy.last_detection_name = "alexa"
+    proxy.last_detection_prob = 0.9123
+    proxy.last_detection_vad_score = 0.845
+    proxy.last_detection_rms = 18.4
+    proxy.last_detection_vp6_ms = 7.42
+    proxy.last_veto_ts = 900.25
+    proxy.last_veto_prob = 0.7211
+    proxy.last_veto_vad_score = 0.123
+    proxy.last_veto_rms = 9.1
+    proxy._started_mono = time.monotonic() - 10.0
+    proxy._last_rate_mono = time.monotonic() - 2.0
+    proxy._last_rate_chunks = 100
+    proxy._last_chunks_per_sec = 0.0
+
+    for ms in [float(i) for i in range(1, 101)]:
+        proxy._record_vp6_ms(ms)
+    proxy._record_vp6_ms(float("nan"))  # ignored
+
+    voice_on, gate_state, attrs = proxy._snapshot_telemetry()
+    assert voice_on == "OFF"
+    assert gate_state == "native_mww"
+    assert attrs["forwarded_applicable"] is False
+    assert attrs["vp6_ms_p50"] == 50.0
+    assert attrs["vp6_ms_p95"] == 95.0
+    assert attrs["vp6_ms_p99"] == 99.0
+    assert attrs["vp6_ms_max"] == 100.0
+    assert attrs["vp6_errors"] == 1
+    assert attrs["vp6_recoveries"] == 1
+    assert attrs["last_detection_name"] == "alexa"
+    assert attrs["last_detection_prob"] == 0.9123
+    assert attrs["last_veto_ts"] == 900.25
+    assert attrs["chunks_per_sec"] > 0.0
+    print("  [PASS] VP6 proxy observability metrics (percentiles/latch/rate/errors) OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
     test_multiview_confusion_matrix()
     test_fusion_and_vad_gate_policy()
+    test_vad_proxy_observability_metrics()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()
