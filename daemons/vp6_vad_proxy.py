@@ -55,6 +55,9 @@ except Exception:
     MWW_CONFIG_PATH = Path("/opt/mtk-apu/models/alexa.json")
     MWW_FE_LIB_PATH = Path("/opt/mtk-apu/libmicro_frontend.so")
 
+VAD_MODEL_PATH = MWW_MODEL_PATH.with_name("vad.tflite")
+VAD_CONFIG_PATH = MWW_CONFIG_PATH.with_name("vad.json")
+
 try:
     from structured_log import configure_logging
 except ImportError:  # pragma: no cover - standalone fallback
@@ -431,6 +434,8 @@ class WyomingVADProxyServer:
         self.vad_lock = asyncio.Lock()
         self.vad: Optional[VP6AudioVAD] = None
         self.mww: Optional[object] = None
+        self.neural_vad: Optional[object] = None
+        self.vad_backend = "dft_vad"
         self.mode = "initializing"
         self._last_vad_err_log = 0.0
         self._vad_was_lost = False
@@ -452,6 +457,12 @@ class WyomingVADProxyServer:
         self.last_rms = 0.0
         self.last_cycles = 0
         self.last_vp6_ms = 0.0
+        self.last_mww_cycles = 0
+        self.last_mww_ms = 0.0
+        self.last_neural_vad_cycles = 0
+        self.last_neural_vad_ms = 0.0
+        self.last_neural_vad_prob = 0.0
+        self.last_neural_vad_avg_prob = 0.0
         self._vp6_ms_samples: deque[float] = deque(maxlen=256)
         self.vp6_errors = 0
         self.vp6_recoveries = 0
@@ -518,24 +529,59 @@ class WyomingVADProxyServer:
                     except Exception as vad_exc:
                         self.vad = None
                         LOG.warning("VP6 Core %d shared formant VAD init failed (%s); running MWW un-gated", self.args.core, vad_exc)
+                    req_backend = str(
+                        getattr(self.args, "vad_backend", None)
+                        or os.environ.get("VP6_VAD_BACKEND")
+                        or "neural_vad"
+                    ).strip().lower()
+                    vad_model = Path(getattr(self.args, "vad_model", VAD_MODEL_PATH))
+                    vad_config = Path(getattr(self.args, "vad_config", VAD_CONFIG_PATH))
+                    if req_backend == "neural_vad" and VP6MicroWakeWord is not None and vad_model.exists():
+                        try:
+                            self.neural_vad = VP6MicroWakeWord(
+                                model_path=vad_model,
+                                config_path=vad_config,
+                                core=self.args.core,
+                                apu=self.mww.apu,
+                                own_frontend=False,
+                            )
+                            self.vad_backend = "neural_vad"
+                        except Exception as nvad_exc:
+                            self.neural_vad = None
+                            self.vad_backend = "dft_vad"
+                            LOG.warning(
+                                "VP6 Core %d neural VAD init failed (%s); falling back to dft_vad",
+                                self.args.core, nvad_exc,
+                            )
+                    else:
+                        self.neural_vad = None
+                        self.vad_backend = "dft_vad"
+                        if req_backend == "neural_vad" and not vad_model.exists():
+                            LOG.warning("neural VAD model missing (%s); falling back to dft_vad", vad_model)
+                else:
+                    self.neural_vad = None
+                    self.vad_backend = "dft_vad"
                 self.mode = "native_mww"
                 self.gate_state = STATE_NATIVE_MWW
                 if self._vad_was_lost:
                     self.vp6_recoveries += 1
                 self._vad_was_lost = False
                 LOG.info(
-                    "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_min=%.2f, vad_bypass=%.3f)",
+                    "Initialized native VP6 Core %d microWakeWord (%s, preset=%s, cutoff=%.2f, win=%d, vad_gate=%s, vad_backend=%s, vad_min=%.2f, vad_bypass=%.3f)",
                     self.args.core,
                     self.mww.wake_word,
                     self.mww_settings["preset"],
                     self.mww.probability_cutoff,
                     self.mww.sliding_window_size,
-                    self.vad is not None,
+                    bool(self.mww_settings["vad_gate"]) and (self.neural_vad is not None or self.vad is not None),
+                    self.vad_backend,
                     float(self.mww_settings["vad_min_score"]),
                     float(self.mww_settings["vad_bypass_prob"]),
                 )
                 return True
             except Exception as exc:
+                self.neural_vad = None
+                self.vad_backend = "dft_vad"
                 self.vad = None
                 self.mww = None
                 LOG.warning("VP6 Core %d microWakeWord init failed (%s)", self.args.core, exc)
@@ -568,6 +614,13 @@ class WyomingVADProxyServer:
             return False
 
     def _drop_engine_sync(self, reason: str) -> None:
+        if self.neural_vad is not None:
+            try:
+                self.neural_vad.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self.neural_vad = None
+        self.vad_backend = "dft_vad"
         if self.vad is not None:
             try:
                 self.vad.close()
@@ -638,7 +691,10 @@ class WyomingVADProxyServer:
         now = time.monotonic()
         voice_on = "ON" if (self.gate_state == STATE_ACTIVE or now < self._detect_active_until) else "OFF"
         fwd_pct = round(100.0 * self.forwarded_chunks / max(1, self.total_chunks), 1)
-        vad_gate = bool(self.vad is not None and not getattr(self.args, "no_mww_vad_gate", False))
+        vad_gate = bool(
+            (self.neural_vad is not None or self.vad is not None)
+            and not getattr(self.args, "no_mww_vad_gate", False)
+        )
         rate_dt = now - self._last_rate_mono
         if rate_dt >= 1.0:
             self._last_chunks_per_sec = (self.total_chunks - self._last_rate_chunks) / rate_dt
@@ -652,6 +708,13 @@ class WyomingVADProxyServer:
             "speech_score": round(self.last_score, 3),
             "vad_score": round(self.last_vad_score, 3),
             "vad_gate": vad_gate,
+            "vad_backend": self.vad_backend,
+            "neural_vad_prob": round(self.last_neural_vad_prob, 4),
+            "neural_vad_avg_prob": round(self.last_neural_vad_avg_prob, 4),
+            "neural_vad_ms": round(self.last_neural_vad_ms, 2),
+            "neural_vad_cycles": self.last_neural_vad_cycles,
+            "mww_vp6_ms": round(self.last_mww_ms, 2),
+            "mww_vp6_cycles": self.last_mww_cycles,
             "prob": round(self.last_prob, 4),
             "avg_prob": round(self.last_avg_prob, 4),
             "detections": self.detections,
@@ -717,7 +780,12 @@ class WyomingVADProxyServer:
             "ambient_rms": round(self.last_rms, 1),
             "speech_score": round(self.last_score, 3),
             "vad_score": round(self.last_vad_score, 3),
-            "vad_gate": bool(self.vad is not None and not getattr(self.args, "no_mww_vad_gate", False)),
+            "vad_gate": bool(
+                (self.neural_vad is not None or self.vad is not None)
+                and not getattr(self.args, "no_mww_vad_gate", False)
+            ),
+            "vad_backend": self.vad_backend,
+            "neural_vad_prob": round(self.last_neural_vad_prob, 4),
             "mode": self.mode,
             "detections": self.detections,
             "vetoed_detections": self.vetoed_detections,
@@ -990,31 +1058,77 @@ class WyomingVADProxyServer:
                     if len(mww_pcm_ring) > mww_ring_max:
                         del mww_pcm_ring[:-mww_ring_max]
                     try:
-                        async with self.vad_lock:
+                        def _step_mww_and_vad(_pcm: bytes = payload):
                             cur_mww = self.mww
                             if cur_mww is None:
                                 raise RuntimeError("VP6 microWakeWord unavailable")
-                            chunk_res = await asyncio.to_thread(cur_mww.process_pcm, payload)  # type: ignore[attr-defined]
+                            feats = cur_mww.extract_feature_chunks(_pcm)  # type: ignore[attr-defined]
+                            m_res = []
+                            n_res = []
+                            nvad_err: Optional[str] = None
+                            for ch in feats:
+                                m_res.append(cur_mww.infer_feature_chunk(ch))  # type: ignore[attr-defined]
+                                cur_nvad = self.neural_vad
+                                if (
+                                    cur_nvad is not None
+                                    and self.vad_backend == "neural_vad"
+                                    and bool(self.mww_settings["vad_gate"])
+                                ):
+                                    try:
+                                        n_res.append(cur_nvad.infer_feature_chunk(ch))  # type: ignore[attr-defined]
+                                    except Exception as exc_nv:
+                                        nvad_err = str(exc_nv)
+                                        try:
+                                            cur_nvad.close()  # type: ignore[attr-defined]
+                                        except Exception:
+                                            pass
+                                        self.neural_vad = None
+                                        self.vad_backend = "dft_vad"
+                            return m_res, n_res, nvad_err
+
+                        async with self.vad_lock:
+                            chunk_res, nvad_res, nvad_err = await asyncio.to_thread(_step_mww_and_vad)
+                        if nvad_err is not None:
+                            LOG.warning(
+                                "VP6 Core %d neural VAD runtime error (%s); fell back to dft_vad",
+                                self.args.core, nvad_err,
+                            )
                         if chunk_res:
                             last_r = chunk_res[-1]
                             self.last_prob = float(last_r["prob"])
                             self.last_avg_prob = float(last_r["avg_prob"])
                             self.last_score = self.last_avg_prob
-                            self.last_cycles = int(last_r["cycles"])
-                            self._record_vp6_ms(float(last_r["vp6_ms"]))
+                            self.last_mww_cycles = int(last_r["cycles"])
+                            self.last_mww_ms = float(last_r["vp6_ms"])
+                            nvad_cyc = 0
+                            nvad_ms = 0.0
+                            if nvad_res:
+                                last_nv = nvad_res[-1]
+                                self.last_neural_vad_prob = float(last_nv["prob"])
+                                self.last_neural_vad_avg_prob = float(last_nv["avg_prob"])
+                                nvad_cyc = int(last_nv["cycles"])
+                                nvad_ms = float(last_nv["vp6_ms"])
+                                self.last_vad_score = max(self.last_neural_vad_prob, self.last_neural_vad_avg_prob)
+                                if now > vad_peak_until or self.last_vad_score >= vad_peak_score:
+                                    vad_peak_score = self.last_vad_score
+                                    vad_peak_until = now + 0.45
+                            self.last_neural_vad_cycles = nvad_cyc
+                            self.last_neural_vad_ms = nvad_ms
+                            self.last_cycles = self.last_mww_cycles + nvad_cyc
+                            self._record_vp6_ms(self.last_mww_ms + nvad_ms)
                             det_hit = any(r["detected"] for r in chunk_res)
-                            vad_gate_on = (
-                                self.vad is not None
-                                and bool(self.mww_settings["vad_gate"])
-                                and len(mww_pcm_ring) >= mww_ring_max
+                            using_nvad = self.neural_vad is not None and self.vad_backend == "neural_vad"
+                            vad_gate_on = bool(self.mww_settings["vad_gate"]) and (
+                                using_nvad or (self.vad is not None and len(mww_pcm_ring) >= mww_ring_max)
                             )
                             if det_hit and now >= cooldown_until:
                                 if vad_gate_on:
-                                    async with self.vad_lock:
-                                        cur_vad = self.vad
-                                        if cur_vad is not None:
-                                            vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
-                                            self.last_vad_score = float(vad_res["score"])
+                                    if not using_nvad:
+                                        async with self.vad_lock:
+                                            cur_vad = self.vad
+                                            if cur_vad is not None:
+                                                vad_res = await asyncio.to_thread(cur_vad.evaluate, bytes(mww_pcm_ring))
+                                                self.last_vad_score = float(vad_res["score"])
                                     effective_vad = max(
                                         self.last_vad_score,
                                         vad_peak_score if now <= vad_peak_until else 0.0,
@@ -1036,14 +1150,16 @@ class WyomingVADProxyServer:
                                         cooldown_until = now + min(0.5, self.args.cooldown_s)
                                         det_name = last_detect_names[0] if last_detect_names else "alexa"
                                         LOG.info(
-                                            "VP6 Core %d MWW DETECTION VETOED by formant VAD '%s' "
+                                            "VP6 Core %d MWW DETECTION VETOED by %s '%s' "
                                             "(corr_id=%s, avg_prob=%.4f, vad_score=%.3f, rms=%.1f)",
-                                            self.args.core, det_name, veto_corr, self.last_avg_prob, self.last_vad_score, self.last_rms,
+                                            self.args.core, self.vad_backend, det_name, veto_corr, self.last_avg_prob, self.last_vad_score, self.last_rms,
                                             extra={"event": "vp6_detection_vetoed", "corr_id": veto_corr},
                                         )
                                         async with self.vad_lock:
                                             if self.mww is not None:
                                                 await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
+                                            if self.neural_vad is not None:
+                                                await asyncio.to_thread(self.neural_vad.reset)  # type: ignore[attr-defined]
                                         self._schedule_telemetry(force=True)
                                         continue
                                 cooldown_until = now + self.args.cooldown_s
@@ -1063,8 +1179,8 @@ class WyomingVADProxyServer:
                                 # wyoming_log_wrapper picks up the exact same corr_id with no race.
                                 self._write_vad_snapshot()
                                 LOG.info(
-                                    "VP6 Core %d NATIVE DETECTION '%s' (corr_id=%s, avg_prob=%.4f, vad_score=%.3f, vp6=%.2f ms)",
-                                    self.args.core, det_name, det_corr, self.last_avg_prob, self.last_vad_score, self.last_vp6_ms,
+                                    "VP6 Core %d NATIVE DETECTION '%s' (corr_id=%s, avg_prob=%.4f, vad_backend=%s, vad_score=%.3f, vp6=%.2f ms)",
+                                    self.args.core, det_name, det_corr, self.last_avg_prob, self.vad_backend, self.last_vad_score, self.last_vp6_ms,
                                     extra={"event": "vp6_native_detection", "corr_id": det_corr},
                                 )
                                 client_w.write(_encode_wyoming_frame("detection", {"name": det_name, "timestamp": ts_ns, "corr_id": det_corr}))
@@ -1072,9 +1188,11 @@ class WyomingVADProxyServer:
                                 async with self.vad_lock:
                                     if self.mww is not None:
                                         await asyncio.to_thread(self.mww.reset)  # type: ignore[attr-defined]
+                                    if self.neural_vad is not None:
+                                        await asyncio.to_thread(self.neural_vad.reset)  # type: ignore[attr-defined]
                                 self._schedule_telemetry(force=True)
                                 continue
-                            if vad_gate_on and (now - last_vad_cal_ts) >= 0.12:
+                            if (not using_nvad) and vad_gate_on and (now - last_vad_cal_ts) >= 0.12:
                                 last_vad_cal_ts = now
                                 async with self.vad_lock:
                                     cur_vad = self.vad
@@ -1299,6 +1417,9 @@ class WyomingVADProxyServer:
             except asyncio.CancelledError:
                 pass
             async with self.vad_lock:
+                if self.neural_vad is not None:
+                    self.neural_vad.close()  # type: ignore[attr-defined]
+                    self.neural_vad = None
                 if self.vad is not None:
                     self.vad.close()
                     self.vad = None
@@ -1315,6 +1436,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mww-model", default=str(MWW_MODEL_PATH))
     p.add_argument("--mww-config", default=str(MWW_CONFIG_PATH))
     p.add_argument("--mww-fe-lib", default=str(MWW_FE_LIB_PATH))
+    p.add_argument(
+        "--vad-backend",
+        choices=["neural_vad", "dft_vad"],
+        default=None,
+        help="MWW veto backend (default: neural_vad or VP6_VAD_BACKEND; auto-falls back to dft_vad)",
+    )
+    p.add_argument("--vad-model", default=str(VAD_MODEL_PATH))
+    p.add_argument("--vad-config", default=str(VAD_CONFIG_PATH))
     p.add_argument("--cooldown-s", type=float, default=1.5)
     p.add_argument(
         "--mww-sensitivity",
@@ -1360,6 +1489,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if proxy.neural_vad is not None:
+            proxy.neural_vad.close()  # type: ignore[attr-defined]
         if proxy.vad is not None:
             proxy.vad.close()
         if proxy.mww is not None:

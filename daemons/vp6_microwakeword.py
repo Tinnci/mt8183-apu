@@ -296,6 +296,9 @@ class VP6MicroWakeWord:
         core: int = 0,
         probability_cutoff: Optional[float] = None,
         sliding_window_size: Optional[int] = None,
+        *,
+        apu: Optional[MTKAPU] = None,
+        own_frontend: bool = True,
     ) -> None:
         self.core = int(core)
         self.model_path = Path(model_path)
@@ -318,11 +321,14 @@ class VP6MicroWakeWord:
         )
         self.feature_step_size = int(micro_cfg.get("feature_step_size", 10))
 
-        self.fe = MicroFrontend(fe_lib_path)
-        self.apu = MTKAPU()
+        self.fe: Optional[MicroFrontend] = MicroFrontend(fe_lib_path) if own_frontend else None
+        self._owns_apu = apu is None
+        self.apu = apu if apu is not None else MTKAPU()
         if not self.apu.is_online(self.core):
-            self.fe.close()
-            self.apu.close()
+            if self.fe is not None:
+                self.fe.close()
+            if self._owns_apu:
+                self.apu.close()
             raise RuntimeError(f"VP6 core {self.core} is offline")
 
         parsed = _parse_mww_tflite(self.model_path.read_bytes())
@@ -476,9 +482,13 @@ class VP6MicroWakeWord:
                 if op_name == "FULLY_CONNECTED":
                     in_shp = [int(x) for x in t_in["shape"]]  # type: ignore[union-attr]
                     out_shp = [int(x) for x in t_out["shape"]]  # type: ignore[union-attr]
-                    m = in_shp[0]
-                    k = in_shp[1]
-                    n = out_shp[1]
+                    f_shp = [int(x) for x in flt_t["shape"]]  # type: ignore[union-attr]
+                    n = out_shp[-1]
+                    k = f_shp[-1]
+                    in_elems = 1
+                    for dim in in_shp:
+                        in_elems *= dim
+                    m = in_elems // k
                     act_min, act_max = _act_bounds(int(opts["act"]), out_scale, out_zp)
                     qparams_i32 = array.array("i")
                     for ch in range(n):
@@ -634,7 +644,8 @@ class VP6MicroWakeWord:
         self.last_avg_prob = 0.0
 
     def reset(self) -> None:
-        self.fe.reset()
+        if self.fe is not None:
+            self.fe.reset()
         self.state_bo.write(self._state_init)
         self._pcm_tail.clear()
         self._feat_frames.clear()
@@ -650,8 +661,11 @@ class VP6MicroWakeWord:
         self.steps_bo.close()
         self.act_bos.clear()
         self.data_bos.clear()
-        self.fe.close()
-        self.apu.close()
+        if self.fe is not None:
+            self.fe.close()
+            self.fe = None
+        if self._owns_apu:
+            self.apu.close()
 
     def infer_feature_chunk(self, feat_3x40_i8: bytes) -> dict[str, float | int]:
         """Run 1 batched VP6 Core 0 graph step on a [1, 3, 40] INT8 spectrogram chunk."""
@@ -680,10 +694,12 @@ class VP6MicroWakeWord:
             "vp6_ms": vp6_ms,
         }
 
-    def process_pcm(self, pcm16_bytes: bytes) -> list[dict[str, float | int]]:
-        """Consume arbitrary 16 kHz mono s16le PCM and return per-chunk inference results."""
+    def extract_feature_chunks(self, pcm16_bytes: bytes) -> list[bytes]:
+        """Consume 16 kHz mono s16le PCM and return [1, chunk_frames, 40] INT8 spectrogram chunks."""
+        if self.fe is None:
+            raise RuntimeError("MicroFrontend disabled on shared-frontend instance")
         self._pcm_tail.extend(pcm16_bytes)
-        results: list[dict[str, float | int]] = []
+        chunks: list[bytes] = []
         step_bytes = MicroFrontend.BYTES_PER_10MS
         pos = 0
         total = len(self._pcm_tail)
@@ -697,9 +713,12 @@ class VP6MicroWakeWord:
             if frame is not None:
                 self._feat_frames.append(frame)
                 if len(self._feat_frames) == self.chunk_frames:
-                    chunk = b"".join(self._feat_frames)
+                    chunks.append(b"".join(self._feat_frames))
                     self._feat_frames.clear()
-                    results.append(self.infer_feature_chunk(chunk))
         if pos > 0:
             del self._pcm_tail[:pos]
-        return results
+        return chunks
+
+    def process_pcm(self, pcm16_bytes: bytes) -> list[dict[str, float | int]]:
+        """Consume arbitrary 16 kHz mono s16le PCM and return per-chunk inference results."""
+        return [self.infer_feature_chunk(ch) for ch in self.extract_feature_chunks(pcm16_bytes)]

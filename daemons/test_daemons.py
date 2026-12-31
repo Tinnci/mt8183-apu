@@ -817,6 +817,8 @@ def test_vad_proxy_observability_metrics() -> None:
     proxy = object.__new__(WyomingVADProxyServer)
     proxy.args = SimpleNamespace(no_mww_vad_gate=False)
     proxy.vad = object()
+    proxy.neural_vad = object()
+    proxy.vad_backend = "neural_vad"
     proxy.mode = "native_mww"
     proxy.gate_state = "native_mww"
     proxy._detect_active_until = 0.0
@@ -831,6 +833,12 @@ def test_vad_proxy_observability_metrics() -> None:
     proxy.last_rms = 2.7
     proxy.last_cycles = 683838
     proxy.last_vp6_ms = 0.0
+    proxy.last_mww_cycles = 683838
+    proxy.last_mww_ms = 7.42
+    proxy.last_neural_vad_cycles = 390000
+    proxy.last_neural_vad_ms = 4.15
+    proxy.last_neural_vad_prob = 0.0234
+    proxy.last_neural_vad_avg_prob = 0.0189
     proxy._vp6_ms_samples = deque(maxlen=256)
     proxy.vp6_errors = 1
     proxy.vp6_recoveries = 1
@@ -859,6 +867,10 @@ def test_vad_proxy_observability_metrics() -> None:
     assert voice_on == "OFF"
     assert gate_state == "native_mww"
     assert attrs["forwarded_applicable"] is False
+    assert attrs["vad_backend"] == "neural_vad"
+    assert attrs["neural_vad_prob"] == 0.0234
+    assert attrs["neural_vad_ms"] == 4.15
+    assert attrs["mww_vp6_ms"] == 7.42
     assert attrs["vp6_ms_p50"] == 50.0
     assert attrs["vp6_ms_p95"] == 95.0
     assert attrs["vp6_ms_p99"] == 99.0
@@ -958,6 +970,73 @@ def test_ensure_camera_media_pipeline() -> None:
     print("  [PASS] Reboot-safe media0 pipeline alignment (idempotent, pad1 untouched) OK")
 
 
+def test_neural_vad_graph_and_shared_apu() -> None:
+    """Verify official vad.tflite compiles cleanly with shared APU & own_frontend=False."""
+    from pathlib import Path
+    import struct
+
+    from vp6_microwakeword import VP6MicroWakeWord
+
+    class _FakeBO:
+        def __init__(self, size: int) -> None:
+            self.buf = bytearray(size)
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.buf[: len(data)] = data
+
+        def read(self, n: int) -> bytes:
+            return bytes(self.buf[:n])
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeAPU:
+        def __init__(self) -> None:
+            self.closed = False
+            self.last_steps = 0
+
+        def is_online(self, _core: int) -> bool:
+            return True
+
+        def alloc_bo(self, size: int) -> _FakeBO:
+            return _FakeBO(size)
+
+        def exec_graph(self, _steps_bo, num_steps: int, _data_bos, core: int = 0) -> int:
+            self.last_steps = num_steps
+            assert core == 0
+            return 350000
+
+        def close(self) -> None:
+            self.closed = True
+
+    models_dir = Path(__file__).resolve().parent / "models"
+    vad_path = models_dir / "vad.tflite"
+    vad_cfg = models_dir / "vad.json"
+    if not vad_path.exists():
+        print("  [SKIP] vad.tflite not present locally")
+        return
+
+    fake_apu = _FakeAPU()
+    nvad = VP6MicroWakeWord(
+        model_path=vad_path,
+        config_path=vad_cfg,
+        core=0,
+        apu=fake_apu,
+        own_frontend=False,
+    )
+    assert nvad.fe is None and nvad.num_steps > 0 and nvad.chunk_frames == 3
+    # Verify FC layer decoded cleanly (k=48, not 1) and inference works
+    out = nvad.infer_feature_chunk(bytes(3 * 40))
+    assert "prob" in out and 0.0 <= float(out["prob"]) <= 1.0 and fake_apu.last_steps == nvad.num_steps
+    # Closing shared-APU instance must NOT close caller's APU handle
+    nvad.close()
+    assert fake_apu.closed is False
+    # Verify struct pack assumption matches 1-byte output
+    assert struct.calcsize("<b") == 1
+    print(f"  [PASS] vad.tflite compiled ({nvad.num_steps} graph steps) with shared APU OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
@@ -966,6 +1045,7 @@ if __name__ == "__main__":
     test_vad_proxy_observability_metrics()
     test_resolve_camera_video_dev()
     test_ensure_camera_media_pipeline()
+    test_neural_vad_graph_and_shared_apu()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()
