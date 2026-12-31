@@ -1577,8 +1577,13 @@ def run_daemon(args: argparse.Namespace) -> None:
                             )
                             bg_ref_gray96 = None
                             prev_gray96 = None
+                            last_res = None
+                            last_spatial = None
+                            last_pub_ts = 0.0
                         if cam_cfg["black_level"] != prev_cfg["black_level"]:
                             bg_ref_gray96 = None
+                            last_res = None
+                            last_pub_ts = 0.0
                         ae_oob_streak = 0
                         LOG.info(
                             "Hot-reloaded %s (ae=[%.0f,%.0f], p98=%.0f, deb=%d, crop=[%d,%d,%d,%d], bl=%d)",
@@ -1682,14 +1687,22 @@ def run_daemon(args: argparse.Namespace) -> None:
                         }
                     )
                 if (now - last_pub_ts) >= 5.0 and last_pub_attrs is not None:
-                    last_pub_ts = now
                     pub_attrs = dict(last_pub_attrs)
                     pub_attrs["motion_mad"] = round(motion_mad, 2)
                     pub_attrs["p50_luma"] = round(p50_luma, 1)
                     pub_attrs["capture_ms"] = round(cap_ms, 2)
+                    pub_attrs["gain"] = gain
+                    pub_attrs["exposure"] = exposure
+                    pub_attrs["vblank"] = vblank
+                    pub_attrs["crop"] = [
+                        int(cam_cfg["crop_x0"]), int(cam_cfg["crop_y0"]),
+                        int(cam_cfg["crop_w"]), int(cam_cfg["crop_h"]),
+                    ]
+                    pub_attrs["ae_p50_target"] = [round(float(cam_cfg["ae_p50_lo"]), 1), round(float(cam_cfg["ae_p50_hi"]), 1)]
                     mqtt.publish("kukui/vp6_npu/proximity/presence", pres_str, retain=True)
                     mqtt.publish("kukui/vp6_npu/proximity/state", stable_state, retain=True)
                     mqtt.publish("kukui/vp6_npu/proximity/attrs", pub_attrs, retain=True)
+                    # Do not reset last_pub_ts here so periodic NPU heartbeats can publish fresh scores.
                 poll_interval = 0.50 if is_dark else args.motion_poll_interval
                 elapsed = time.monotonic() - loop_t0
                 sleep_for = max(0.0, poll_interval - elapsed)
