@@ -227,6 +227,25 @@ def ensure_camera_media_pipeline(
 
 
 DEFAULT_SPATIAL_MODEL_PATH = DEFAULT_MODEL_PATH.parent / "vp6_multitask_rgb_model.json"
+DEFAULT_CAM_CONFIG_PATH = Path.home() / ".config" / "kukui-display" / "vp6-cam-config.json"
+DEFAULT_CAM_RUNTIME_CONFIG: dict[str, object] = {
+    "ae_p50_lo": 95.0,
+    "ae_p50_hi": 135.0,
+    "ae_p98_guard": 253.0,
+    "ae_p98_min_p50": 80.0,
+    "ae_debounce_frames": 2,
+    "ae_gain_min": 16,
+    "black_level": 12,
+    "gamma_lsc": True,
+    "clahe": True,
+    "crop_x0": 0,
+    "crop_y0": 0,
+    "crop_w": 0,
+    "crop_h": 0,
+    "far_threshold": 0.52,
+    "near_threshold": 0.78,
+    "static_bg_mad": 5.5,
+}
 AVAIL_TOPIC = "kukui/vp6_npu/proximity/availability"
 LINE_TIME_US = 24.0
 SPATIAL_ZONES = ("empty", "near", "mid", "far")
@@ -558,6 +577,126 @@ def fit_vblank_for_exposure(exp: int, min_vblank: int = 1200, max_vblank: int = 
     return max(min_vblank, min(max_vblank, aligned))
 
 
+def load_cam_runtime_config(path: Path, base: dict[str, object]) -> dict[str, object]:
+    """Load and clamp hot-reloadable Core 1 camera/AE/ISP/ROI config."""
+    cfg = dict(base)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return cfg
+
+    def _f(key: str, lo: float, hi: float) -> Optional[float]:
+        raw = data.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        v = float(raw)
+        if not math.isfinite(v):
+            return None
+        return max(lo, min(hi, v))
+
+    def _i(key: str, lo: int, hi: int) -> Optional[int]:
+        raw = data.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        return max(lo, min(hi, int(raw)))
+
+    for key, lo, hi in (
+        ("ae_p50_lo", 20.0, 200.0),
+        ("ae_p50_hi", 40.0, 240.0),
+        ("ae_p98_guard", 200.0, 255.0),
+        ("ae_p98_min_p50", 20.0, 220.0),
+        ("far_threshold", 0.20, 0.90),
+        ("near_threshold", 0.40, 0.98),
+        ("static_bg_mad", 1.0, 30.0),
+    ):
+        fv = _f(key, lo, hi)
+        if fv is not None:
+            cfg[key] = round(fv, 3)
+    if float(cfg["ae_p50_hi"]) <= float(cfg["ae_p50_lo"]) + 10.0:
+        cfg["ae_p50_hi"] = min(240.0, float(cfg["ae_p50_lo"]) + 20.0)
+    if float(cfg["near_threshold"]) <= float(cfg["far_threshold"]) + 0.05:
+        cfg["near_threshold"] = min(0.98, float(cfg["far_threshold"]) + 0.10)
+
+    for key, lo, hi in (
+        ("ae_debounce_frames", 1, 10),
+        ("ae_gain_min", 16, 128),
+        ("black_level", 0, 32),
+        ("crop_x0", 0, 1504),
+        ("crop_y0", 0, 1104),
+        ("crop_w", 0, 1600),
+        ("crop_h", 0, 1200),
+    ):
+        iv = _i(key, lo, hi)
+        if iv is not None:
+            cfg[key] = iv
+
+    for key in ("gamma_lsc", "clahe"):
+        if isinstance(data.get(key), bool):
+            cfg[key] = bool(data[key])
+    return cfg
+
+
+def compute_next_ae(
+    *,
+    p50_luma: float,
+    p98_luma: float,
+    vblank: int,
+    exposure: int,
+    gain: int,
+    mains_hz: int = 50,
+    lo_target: float = 95.0,
+    hi_target: float = 135.0,
+    p98_guard: float = 253.0,
+    p98_min_p50: float = 80.0,
+    gain_min: int = 16,
+    oob_streak: int = 0,
+    debounce_frames: int = 2,
+) -> tuple[int, int, int, int]:
+    """Compute stabilized exposure-first AE target with highlight guard & debounce.
+
+    Returns (new_vblank, new_exposure, new_gain, new_oob_streak).
+    """
+    too_dark = p50_luma < lo_target and p98_luma < p98_guard
+    too_bright = p50_luma > hi_target or (p98_luma >= p98_guard and p50_luma >= p98_min_p50)
+    if not too_dark and not too_bright:
+        return vblank, exposure, gain, 0
+
+    next_streak = oob_streak + 1
+    if next_streak < max(1, debounce_frames):
+        return vblank, exposure, gain, next_streak
+
+    new_vb, new_exp, new_gain = vblank, exposure, gain
+    if too_dark:
+        if exposure < 4167:
+            cand_exp = quantize_exposure(
+                max(exposure + 417, int(round(exposure * 1.30))), 6667, mains_hz
+            )
+            cand_vb = fit_vblank_for_exposure(cand_exp)
+            if cand_vb > new_vb or (new_vb - cand_vb) >= 256:
+                new_vb = cand_vb
+            max_allowed = min(7196, 1200 + new_vb - 4)
+            new_exp = min(max_allowed, cand_exp)
+        elif exposure < 6667 or gain < 248:
+            cand_exp = quantize_exposure(
+                max(exposure + 417, int(round(exposure * 1.25))), 6667, mains_hz
+            )
+            new_vb = max(new_vb, fit_vblank_for_exposure(cand_exp))
+            max_allowed = min(7196, 1200 + new_vb - 4)
+            new_exp = min(max_allowed, cand_exp)
+            new_gain = min(248, max(gain + 16, int(round(gain * 1.25))))
+    elif too_bright:
+        if gain > gain_min:
+            new_gain = max(gain_min, int(round(gain * 0.78)))
+        elif exposure > 4:
+            max_allowed = min(7196, 1200 + new_vb - 4)
+            new_exp = quantize_exposure(int(round(exposure * 0.78)), max_allowed, mains_hz)
+            if new_exp == exposure:
+                new_exp = max(4, exposure - 104)
+            cand_vb = fit_vblank_for_exposure(new_exp)
+            if (new_vb - cand_vb) >= 256:
+                new_vb = cand_vb
+    return new_vb, new_exp, new_gain, 0
+
+
 def seed_exposure_from_lux(lux: Optional[float], mains_hz: int = 50) -> tuple[int, int, int]:
     """Return initial ov02a10 (vblank, exposure [4..7196], analogue_gain [16..248]) for lux."""
     if lux is None:
@@ -621,6 +760,12 @@ class V4L2Cam:
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.v4l2_cam_grab_rgb_stats.restype = ctypes.c_int
+        self._has_set_crop = hasattr(lib, "v4l2_cam_set_crop")
+        if self._has_set_crop:
+            lib.v4l2_cam_set_crop.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
+            lib.v4l2_cam_set_crop.restype = ctypes.c_int
         self._has_neon_mad = hasattr(lib, "v4l2_cam_motion_mad")
         if self._has_neon_mad:
             lib.v4l2_cam_motion_mad.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
@@ -669,6 +814,11 @@ class V4L2Cam:
     def set_als_lux(self, lux: float) -> None:
         if self._cam:
             self._lib.v4l2_cam_set_als_lux(self._cam, float(lux))
+
+    def set_crop(self, x0: int, y0: int, w: int, h: int) -> bool:
+        if self._cam and self._has_set_crop:
+            return int(self._lib.v4l2_cam_set_crop(self._cam, int(x0), int(y0), int(w), int(h))) == 0
+        return False
 
     def get_info(self) -> tuple[bool, float, float]:
         if not self._cam:
@@ -1245,9 +1395,35 @@ def run_daemon(args: argparse.Namespace) -> None:
     fusion_reason = "none"
     last_res: Optional[dict[str, object]] = None
     last_npu_ts = 0.0
+    cam_cfg = dict(DEFAULT_CAM_RUNTIME_CONFIG)
+    cam_cfg["gamma_lsc"] = not args.no_gamma_lsc
+    cam_cfg["clahe"] = not args.no_clahe
+    cam_cfg["far_threshold"] = args.far_threshold
+    cam_cfg["near_threshold"] = args.near_threshold
+    cam_cfg["static_bg_mad"] = args.static_bg_mad
+    cam_cfg_path = Path(
+        getattr(args, "cam_config", None)
+        or os.environ.get("VP6_CAM_CONFIG")
+        or DEFAULT_CAM_CONFIG_PATH
+    )
+    cam_cfg_mtime_ns = -1
+    last_cam_cfg_check = 0.0
+    cam_config_source = "defaults"
+    ae_oob_streak = 0
+    if cam_cfg_path.exists():
+        try:
+            cam_cfg = load_cam_runtime_config(cam_cfg_path, cam_cfg)
+            cam_cfg_mtime_ns = cam_cfg_path.stat().st_mtime_ns
+            cam_config_source = "file"
+            args.far_threshold = float(cam_cfg["far_threshold"])
+            args.near_threshold = float(cam_cfg["near_threshold"])
+            args.static_bg_mad = float(cam_cfg["static_bg_mad"])
+        except (OSError, ValueError) as exc:
+            LOG.warning("Ignoring invalid %s (%s)", cam_cfg_path, exc)
+
     isp_mode = (
-        ("rggb_awb+gamma+lsc" if not args.no_gamma_lsc else "linear")
-        + ("+clahe" if not args.no_clahe else "")
+        ("rggb_awb+gamma+lsc" if bool(cam_cfg["gamma_lsc"]) else "linear")
+        + ("+clahe" if bool(cam_cfg["clahe"]) else "")
     )
     rot_deg = read_accel_rotation() if args.rotate == "auto" else int(args.rotate)
     prev_rot_deg = rot_deg
@@ -1302,9 +1478,15 @@ def run_daemon(args: argparse.Namespace) -> None:
                 try:
                     cam = V4L2Cam(video_dev=args.video_dev, subdev_path=args.subdev)
                     cam.set_isp(
-                        gamma_lsc=not args.no_gamma_lsc,
-                        clahe=not args.no_clahe,
-                        black_level=12,
+                        gamma_lsc=bool(cam_cfg["gamma_lsc"]),
+                        clahe=bool(cam_cfg["clahe"]),
+                        black_level=int(cam_cfg["black_level"]),
+                    )
+                    cam.set_crop(
+                        int(cam_cfg["crop_x0"]),
+                        int(cam_cfg["crop_y0"]),
+                        int(cam_cfg["crop_w"]),
+                        int(cam_cfg["crop_h"]),
                     )
                     lux = read_als_lux(als_path)
                     vblank, exposure, gain = seed_exposure_from_lux(lux, mains_hz=args.mains_hz)
@@ -1314,9 +1496,13 @@ def run_daemon(args: argparse.Namespace) -> None:
                     prev_gray96 = None
                     bg_ref_gray96 = None
                     ae_changed_prev = False
+                    ae_oob_streak = 0
                     LOG.info(
-                        "Opened persistent V4L2 stream (lux=%s, vb=%d, exp=%d, gain=%d, isp=%s)",
+                        "Opened persistent V4L2 stream (lux=%s, vb=%d, exp=%d, gain=%d, isp=%s, crop=[%d,%d,%d,%d], src=%s)",
                         lux, vblank, exposure, gain, isp_mode,
+                        int(cam_cfg["crop_x0"]), int(cam_cfg["crop_y0"]),
+                        int(cam_cfg["crop_w"]), int(cam_cfg["crop_h"]),
+                        cam_config_source,
                     )
                 except (OSError, RuntimeError) as exc:
                     cam_fail_streak += 1
@@ -1356,45 +1542,81 @@ def run_daemon(args: argparse.Namespace) -> None:
             ae_guard = ae_changed_prev
             bg_diff_mad = cam.motion_mad(gray96, bg_ref_gray96) if bg_ref_gray96 is not None else None
 
+            now_cfg = time.monotonic()
+            if (now_cfg - last_cam_cfg_check) >= 1.0:
+                last_cam_cfg_check = now_cfg
+                try:
+                    st_cfg = cam_cfg_path.stat()
+                except OSError:
+                    st_cfg = None
+                if st_cfg is not None and st_cfg.st_mtime_ns != cam_cfg_mtime_ns:
+                    try:
+                        prev_cfg = cam_cfg
+                        cam_cfg = load_cam_runtime_config(cam_cfg_path, cam_cfg)
+                        cam_cfg_mtime_ns = st_cfg.st_mtime_ns
+                        cam_config_source = "file"
+                        args.far_threshold = float(cam_cfg["far_threshold"])
+                        args.near_threshold = float(cam_cfg["near_threshold"])
+                        args.static_bg_mad = float(cam_cfg["static_bg_mad"])
+                        isp_mode = (
+                            ("rggb_awb+gamma+lsc" if bool(cam_cfg["gamma_lsc"]) else "linear")
+                            + ("+clahe" if bool(cam_cfg["clahe"]) else "")
+                        )
+                        cam.set_isp(
+                            gamma_lsc=bool(cam_cfg["gamma_lsc"]),
+                            clahe=bool(cam_cfg["clahe"]),
+                            black_level=int(cam_cfg["black_level"]),
+                        )
+                        crop_keys = ("crop_x0", "crop_y0", "crop_w", "crop_h")
+                        if any(cam_cfg[k] != prev_cfg[k] for k in crop_keys):
+                            cam.set_crop(
+                                int(cam_cfg["crop_x0"]),
+                                int(cam_cfg["crop_y0"]),
+                                int(cam_cfg["crop_w"]),
+                                int(cam_cfg["crop_h"]),
+                            )
+                            bg_ref_gray96 = None
+                            prev_gray96 = None
+                        if cam_cfg["black_level"] != prev_cfg["black_level"]:
+                            bg_ref_gray96 = None
+                        ae_oob_streak = 0
+                        LOG.info(
+                            "Hot-reloaded %s (ae=[%.0f,%.0f], p98=%.0f, deb=%d, crop=[%d,%d,%d,%d], bl=%d)",
+                            cam_cfg_path,
+                            float(cam_cfg["ae_p50_lo"]), float(cam_cfg["ae_p50_hi"]),
+                            float(cam_cfg["ae_p98_guard"]), int(cam_cfg["ae_debounce_frames"]),
+                            int(cam_cfg["crop_x0"]), int(cam_cfg["crop_y0"]),
+                            int(cam_cfg["crop_w"]), int(cam_cfg["crop_h"]),
+                            int(cam_cfg["black_level"]),
+                        )
+                    except (OSError, ValueError) as exc:
+                        LOG.warning("Ignoring invalid %s (%s)", cam_cfg_path, exc)
+
             als_lux = read_als_lux(als_path)
             if als_lux is not None:
                 cam.set_als_lux(als_lux)
-            lo_target, hi_target = (60.0, 180.0) if (burst_mode or near_streak == 1 or far_streak == 1) else (75.0, 155.0)
-            new_vb, new_exp, new_gain = vblank, exposure, gain
-
-            # Exposure-first percentile AE with tight dynamic VBLANK + 50/60 Hz anti-banding
-            if p50_luma < lo_target and p98_luma < 245.0:
-                if exposure < 4167:
-                    cand_exp = quantize_exposure(
-                        max(exposure + 417, int(round(exposure * 1.35))), 6667, args.mains_hz
-                    )
-                    cand_vb = fit_vblank_for_exposure(cand_exp)
-                    if cand_vb > new_vb or (new_vb - cand_vb) >= 256:
-                        new_vb = cand_vb
-                    max_allowed = min(7196, 1200 + new_vb - 4)
-                    new_exp = min(max_allowed, cand_exp)
-                elif exposure < 6667 or gain < 248:
-                    cand_exp = quantize_exposure(
-                        max(exposure + 417, int(round(exposure * 1.25))), 6667, args.mains_hz
-                    )
-                    new_vb = max(new_vb, fit_vblank_for_exposure(cand_exp))
-                    max_allowed = min(7196, 1200 + new_vb - 4)
-                    new_exp = min(max_allowed, cand_exp)
-                    new_gain = min(248, max(gain + 16, int(round(gain * 1.25))))
-            elif p50_luma > hi_target or p98_luma >= 248.0:
-                if gain > 32:
-                    min_g = 32 if p50_luma < 220.0 else 16
-                    new_gain = max(min_g, int(round(gain * 0.72)))
-                elif exposure > 4 or gain > 16:
-                    max_allowed = min(7196, 1200 + new_vb - 4)
-                    new_exp = quantize_exposure(int(round(exposure * 0.72)), max_allowed, args.mains_hz)
-                    if new_exp == exposure and exposure > 4:
-                        new_exp = max(4, exposure - 104)
-                    if new_exp <= 417 and gain > 16:
-                        new_gain = max(16, int(round(gain * 0.75)))
-                    cand_vb = fit_vblank_for_exposure(new_exp)
-                    if (new_vb - cand_vb) >= 256:
-                        new_vb = cand_vb
+            base_lo = float(cam_cfg["ae_p50_lo"])
+            base_hi = float(cam_cfg["ae_p50_hi"])
+            lo_target, hi_target = (
+                (max(20.0, base_lo - 10.0), min(240.0, base_hi + 15.0))
+                if (burst_mode or near_streak == 1 or far_streak == 1)
+                else (base_lo, base_hi)
+            )
+            new_vb, new_exp, new_gain, ae_oob_streak = compute_next_ae(
+                p50_luma=p50_luma,
+                p98_luma=p98_luma,
+                vblank=vblank,
+                exposure=exposure,
+                gain=gain,
+                mains_hz=args.mains_hz,
+                lo_target=lo_target,
+                hi_target=hi_target,
+                p98_guard=float(cam_cfg["ae_p98_guard"]),
+                p98_min_p50=float(cam_cfg["ae_p98_min_p50"]),
+                gain_min=int(cam_cfg["ae_gain_min"]),
+                oob_streak=ae_oob_streak,
+                debounce_frames=int(cam_cfg["ae_debounce_frames"]),
+            )
 
             ae_changed_now = (new_vb != vblank or new_exp != exposure or new_gain != gain)
             if ae_changed_now:
@@ -1707,6 +1929,15 @@ def run_daemon(args: argparse.Namespace) -> None:
                 "motion_mad": round(motion_mad, 2),
                 "bg_diff_mad": round(bg_diff_mad, 2) if bg_diff_mad is not None else None,
                 "ae_guard": ae_guard,
+                "ae_oob_streak": ae_oob_streak,
+                "ae_p50_target": [round(float(cam_cfg["ae_p50_lo"]), 1), round(float(cam_cfg["ae_p50_hi"]), 1)],
+                "cam_config_source": cam_config_source,
+                "crop": [
+                    int(cam_cfg["crop_x0"]),
+                    int(cam_cfg["crop_y0"]),
+                    int(cam_cfg["crop_w"]),
+                    int(cam_cfg["crop_h"]),
+                ],
                 "fusion_reason": fusion_reason,
                 "burst_mode": burst_mode,
                 "isp_mode": effective_isp_mode,
@@ -1779,6 +2010,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="MT8183 VP6 Core 1 Persistent-V4L2 MobileNetV1 Proximity Daemon")
     p.add_argument("--camera", "--video-dev", dest="video_dev", default=DEFAULT_VIDEO_DEV)
     p.add_argument("--subdev", default="")
+    p.add_argument("--cam-config", default=None, help="Hot-reloaded JSON SSOT for Core 1 AE/ISP/ROI config")
     p.add_argument("--model", default=str(DEFAULT_MODEL_PATH))
     p.add_argument("--spatial-model", default="")
     p.add_argument("--no-spatial", action="store_true")

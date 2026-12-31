@@ -1190,6 +1190,46 @@ def test_mww_runtime_config_hot_reload() -> None:
     print("  [PASS] vp6-mww-config.json hot-reload & clamping OK")
 
 
+def test_ae_tuning_and_cam_config_reload() -> None:
+    """Verify stabilized AE (highlight guard, gain=16, debounce) & vp6-cam-config.json."""
+    import json
+    from pathlib import Path
+    import tempfile
+
+    from vp6_proximity import DEFAULT_CAM_RUNTIME_CONFIG, compute_next_ae, load_cam_runtime_config
+
+    # 1. Steady band [95, 135] produces zero jitter and resets debounce streak
+    vb, exp, g, st = compute_next_ae(p50_luma=113.0, p98_luma=171.0, vblank=1408, exposure=2500, gain=46, oob_streak=1)
+    assert (vb, exp, g, st) == (1408, 2500, 46, 0)
+
+    # 2. Bright window edge (p98=250) on a dim room (p50=70) must NOT crush exposure
+    vb, exp, g, st = compute_next_ae(p50_luma=70.0, p98_luma=250.0, vblank=3072, exposure=4167, gain=46, oob_streak=1)
+    assert exp >= 4167 and st == 0
+
+    # 3. Single out-of-band frame is debounced; 2nd frame adjusts gain all the way below 32 toward 16
+    vb1, exp1, g1, st1 = compute_next_ae(p50_luma=170.0, p98_luma=210.0, vblank=3072, exposure=4167, gain=32, oob_streak=0)
+    assert (vb1, exp1, g1, st1) == (3072, 4167, 32, 1)
+    vb2, exp2, g2, st2 = compute_next_ae(p50_luma=170.0, p98_luma=210.0, vblank=3072, exposure=4167, gain=32, oob_streak=st1)
+    assert g2 < 32 and g2 >= 16 and st2 == 0
+
+    # 4. Config validation & clamping
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "vp6-cam-config.json"
+        p.write_text(json.dumps({
+            "ae_p50_lo": 100,
+            "ae_p50_hi": 102,  # too close -> auto-widened
+            "ae_gain_min": 4,  # clamped to 16
+            "crop_x0": 0, "crop_y0": 24, "crop_w": 1160, "crop_h": 920,
+            "far_threshold": 0.55, "near_threshold": 0.56,  # auto-widened
+        }), encoding="utf-8")
+        cfg = load_cam_runtime_config(p, DEFAULT_CAM_RUNTIME_CONFIG)
+        assert cfg["ae_p50_hi"] > cfg["ae_p50_lo"] + 10.0
+        assert cfg["ae_gain_min"] == 16
+        assert cfg["crop_w"] == 1160 and cfg["crop_h"] == 920
+        assert cfg["near_threshold"] > cfg["far_threshold"] + 0.05
+    print("  [PASS] Stabilized AE tuning & vp6-cam-config.json clamping OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
@@ -1201,6 +1241,7 @@ if __name__ == "__main__":
     test_neural_vad_graph_and_shared_apu()
     test_fused_mww_graph_bo_remapping()
     test_mww_runtime_config_hot_reload()
+    test_ae_tuning_and_cam_config_reload()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()

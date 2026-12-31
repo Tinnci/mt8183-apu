@@ -47,6 +47,10 @@ typedef struct v4l2_cam {
 	int isp_gamma_lsc;
 	int isp_clahe;
 	int black_level_8b;
+	int crop_x0;
+	int crop_y0;
+	int crop_w;
+	int crop_h;
 	float als_lux;
 	uint32_t awb_r_q8;
 	uint32_t awb_b_q8;
@@ -133,6 +137,42 @@ int v4l2_cam_set_als_lux(v4l2_cam_t *cam, float lux)
 	if (!cam)
 		return -EINVAL;
 	cam->als_lux = lux;
+	return 0;
+}
+
+int v4l2_cam_set_crop(v4l2_cam_t *cam, int x0, int y0, int w, int h)
+{
+	if (!cam)
+		return -EINVAL;
+	if (w <= 0 || h <= 0) {
+		cam->crop_x0 = 0;
+		cam->crop_y0 = 0;
+		cam->crop_w = 0;
+		cam->crop_h = 0;
+		return 0;
+	}
+	int max_w = (int)(cam->width & ~3U);
+	int max_h = (int)(cam->height & ~1U);
+	if (max_w < 96 || max_h < 96)
+		return -EINVAL;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	x0 &= ~3;
+	y0 &= ~1;
+	if (x0 > max_w - 96) x0 = (max_w - 96) & ~3;
+	if (y0 > max_h - 96) y0 = (max_h - 96) & ~1;
+	w &= ~3;
+	h &= ~1;
+	if (w < 96) w = 96;
+	if (h < 96) h = 96;
+	if (x0 + w > max_w) w = (max_w - x0) & ~3;
+	if (y0 + h > max_h) h = (max_h - y0) & ~1;
+	if (w < 96 || h < 96)
+		return -EINVAL;
+	cam->crop_x0 = x0;
+	cam->crop_y0 = y0;
+	cam->crop_w = w;
+	cam->crop_h = h;
 	return 0;
 }
 
@@ -523,7 +563,14 @@ static void downsample_bayer_common(v4l2_cam_t *cam, const uint8_t *src,
 	uint32_t crop_x0 = 0U;
 	uint32_t crop_y0 = 0U;
 
-	if (grid_w == grid_h && sw > sh) {
+	if (cam->crop_w >= 96 && cam->crop_h >= 96 &&
+	    (uint32_t)cam->crop_x0 + (uint32_t)cam->crop_w <= sw &&
+	    (uint32_t)cam->crop_y0 + (uint32_t)cam->crop_h <= sh) {
+		crop_x0 = (uint32_t)cam->crop_x0 & ~3U;
+		crop_y0 = (uint32_t)cam->crop_y0 & ~1U;
+		crop_w = (uint32_t)cam->crop_w & ~3U;
+		crop_h = (uint32_t)cam->crop_h & ~1U;
+	} else if (grid_w == grid_h && sw > sh) {
 		crop_w = crop_h;
 		crop_x0 = ((sw - crop_w) >> 1) & ~1U;
 	} else if (grid_w == grid_h && sh > sw) {
