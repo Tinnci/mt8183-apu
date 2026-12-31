@@ -900,6 +900,64 @@ def test_resolve_camera_video_dev() -> None:
     print("  [PASS] V4L2 dynamic camera node resolution OK")
 
 
+def test_ensure_camera_media_pipeline() -> None:
+    """Verify reboot-safe media0 alignment matches sensor fmt without touching pad1."""
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from vp6_proximity import ensure_camera_media_pipeline, resolve_camera_media_dev
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for node, model in (("media0", "mtk-cam-p1"), ("media1", "mtk-vcodec-dec")):
+            d = root / node
+            d.mkdir()
+            (d / "model").write_text(model + "\n", encoding="utf-8")
+        assert resolve_camera_media_dev(media_sysfs_root=tmp) == "/dev/media0"
+
+    sample_mismatch = """
+- entity 1: mtk-cam-p1 (12 pads, 8 links, 0 routes)
+\tpad1: SOURCE
+\t\t[stream:0 fmt:SBGGR8_1X8/1600x1200 field:none colorspace:srgb]
+\tpad11: SINK
+\t\t[stream:0 fmt:SBGGR10_1X10/1600x1200 field:none colorspace:srgb]
+- entity 56: 1a040000.seninf (12 pads, 3 links, 0 routes)
+\tpad1: SINK
+\t\t[stream:0 fmt:SBGGR10_1X10/1600x1200 field:none colorspace:srgb]
+\tpad4: SOURCE
+\t\t[stream:0 fmt:SBGGR10_1X10/1600x1200 field:none colorspace:srgb]
+- entity 75: ov02a10 4-003d (1 pad, 1 link, 0 routes)
+\tpad0: SOURCE
+\t\t[stream:0 fmt:SRGGB10_1X10/1600x1200 field:none]
+\t\t-> "1a040000.seninf":1 []
+"""
+    calls: list[list[str]] = []
+
+    def _run_mismatch(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout=sample_mismatch if "-p" in cmd else "", stderr="")
+
+    res = ensure_camera_media_pipeline(media_dev="/dev/media0", run_cmd=_run_mismatch)
+    assert res["ok"] is True and res["changed"] is True and res["target_fmt"] == "SRGGB10_1X10/1600x1200"
+    assert len(calls) == 3  # -p, -l enable link, -V align seninf:1 & mtk-cam-p1:11
+    assert "-l" in calls[1]
+    assert '"1a040000.seninf":1 [fmt:SRGGB10_1X10/1600x1200 field:none]' in calls[2][-1]
+    assert '"mtk-cam-p1":11 [fmt:SRGGB10_1X10/1600x1200 field:none]' in calls[2][-1]
+    assert '"mtk-cam-p1":1 ' not in calls[2][-1]
+
+    sample_aligned = sample_mismatch.replace("SBGGR10_1X10", "SRGGB10_1X10").replace("[]", "[ENABLED]")
+    calls.clear()
+
+    def _run_aligned(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout=sample_aligned if "-p" in cmd else "", stderr="")
+
+    res2 = ensure_camera_media_pipeline(media_dev="/dev/media0", run_cmd=_run_aligned)
+    assert res2["ok"] is True and res2["changed"] is False and len(calls) == 1
+    print("  [PASS] Reboot-safe media0 pipeline alignment (idempotent, pad1 untouched) OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
@@ -907,6 +965,7 @@ if __name__ == "__main__":
     test_fusion_and_vad_gate_policy()
     test_vad_proxy_observability_metrics()
     test_resolve_camera_video_dev()
+    test_ensure_camera_media_pipeline()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()

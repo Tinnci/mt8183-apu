@@ -18,6 +18,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import struct
 import subprocess
@@ -91,6 +92,140 @@ def resolve_camera_video_dev(
         candidates.sort(key=lambda item: item[0])
         return candidates[0][1]
     return video_dev if (video_dev and video_dev.startswith("/dev/")) else "/dev/video1"
+
+
+def resolve_camera_media_dev(
+    *,
+    model_name: str = "mtk-cam-p1",
+    media_sysfs_root: str = "/sys/bus/media/devices",
+) -> Optional[str]:
+    """Resolve the /dev/media* node matching the camera ISP model."""
+    for entry in sorted(glob.glob(f"{media_sysfs_root}/media*")):
+        model_file = Path(entry) / "model"
+        try:
+            model = model_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if model == model_name:
+            return f"/dev/{Path(entry).name}"
+    return None
+
+
+def _parse_media_ctl_topology(text: str) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int, str, int], bool]]:
+    """Extract pad formats and link enable states from `media-ctl -p` output."""
+    pad_fmts: dict[tuple[str, int], str] = {}
+    links: dict[tuple[str, int, str, int], bool] = {}
+    cur_entity: Optional[str] = None
+    cur_pad: Optional[int] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        m_ent = re.match(r"^- entity \d+:\s+(.+?)\s+\(", line)
+        if m_ent:
+            cur_entity = m_ent.group(1)
+            cur_pad = None
+            continue
+        m_pad = re.match(r"^pad(\d+):", line)
+        if m_pad and cur_entity is not None:
+            cur_pad = int(m_pad.group(1))
+            continue
+        if cur_entity is None or cur_pad is None:
+            continue
+        m_fmt = re.search(r"fmt:([^\s/\]]+/\d+x\d+)", line)
+        if m_fmt and (cur_entity, cur_pad) not in pad_fmts:
+            pad_fmts[(cur_entity, cur_pad)] = m_fmt.group(1)
+        m_link = re.match(r'^->\s+"([^"]+)":(\d+)\s+\[([^\]]*)\]', line)
+        if m_link:
+            flags = {tok.strip() for tok in m_link.group(3).split(",") if tok.strip()}
+            links[(cur_entity, cur_pad, m_link.group(1), int(m_link.group(2)))] = "ENABLED" in flags
+    return pad_fmts, links
+
+
+def ensure_camera_media_pipeline(
+    *,
+    media_dev: Optional[str] = None,
+    sensor_prefix: str = "ov02a10",
+    seninf_entity: str = "1a040000.seninf",
+    seninf_sink_pad: int = 1,
+    seninf_src_pad: int = 4,
+    cam_entity: str = "mtk-cam-p1",
+    cam_sink_pad: int = 11,
+    default_fmt: str = "SRGGB10_1X10/1600x1200",
+    run_cmd=None,
+) -> dict[str, object]:
+    """Align seninf/camisp sink media-bus formats with the front sensor on boot.
+
+    Leaves mtk-cam-p1's output pad untouched so the driver maps 10-bit sink -> 8-bit
+    source automatically via mtk_cam_mbus_to_8bit().
+    """
+    mdev = media_dev or resolve_camera_media_dev(model_name=cam_entity)
+    if not mdev:
+        return {"ok": False, "changed": False, "reason": "media_dev_not_found"}
+    runner = run_cmd or subprocess.run
+    try:
+        topo_proc = runner(
+            ["media-ctl", "-d", mdev, "-p"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "changed": False, "media_dev": mdev, "reason": f"probe_failed:{exc}"}
+    if topo_proc.returncode != 0:
+        return {"ok": False, "changed": False, "media_dev": mdev, "reason": f"probe_rc:{topo_proc.returncode}"}
+
+    pad_fmts, links = _parse_media_ctl_topology(topo_proc.stdout or "")
+    sensor_entity = next((ent for (ent, pad) in pad_fmts if ent.startswith(sensor_prefix) and pad == 0), "")
+    target_fmt = pad_fmts.get((sensor_entity, 0), default_fmt) if sensor_entity else default_fmt
+
+    changed = False
+    actions: list[str] = []
+    if sensor_entity:
+        link_key = (sensor_entity, 0, seninf_entity, seninf_sink_pad)
+        if links.get(link_key) is False:
+            try:
+                res = runner(
+                    ["media-ctl", "-d", mdev, "-l", f'"{sensor_entity}":0->"{seninf_entity}":{seninf_sink_pad}[1]'],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {"ok": False, "changed": changed, "media_dev": mdev, "reason": f"link_failed:{exc}"}
+            if res.returncode != 0:
+                return {"ok": False, "changed": changed, "media_dev": mdev, "reason": f"link_rc:{res.returncode}"}
+            changed = True
+            actions.append(f"enable_link:{sensor_entity}:0->{seninf_entity}:{seninf_sink_pad}")
+
+    needs_fmt = (
+        pad_fmts.get((seninf_entity, seninf_sink_pad)) != target_fmt
+        or pad_fmts.get((seninf_entity, seninf_src_pad)) != target_fmt
+        or pad_fmts.get((cam_entity, cam_sink_pad)) != target_fmt
+    )
+    if needs_fmt:
+        spec = (
+            f'"{seninf_entity}":{seninf_sink_pad} [fmt:{target_fmt} field:none], '
+            f'"{cam_entity}":{cam_sink_pad} [fmt:{target_fmt} field:none]'
+        )
+        try:
+            res = runner(
+                ["media-ctl", "-d", mdev, "-V", spec],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "changed": changed, "media_dev": mdev, "reason": f"fmt_failed:{exc}"}
+        if res.returncode != 0:
+            return {"ok": False, "changed": changed, "media_dev": mdev, "reason": f"fmt_rc:{res.returncode}"}
+        changed = True
+        actions.append(f"set_fmt:{target_fmt}")
+
+    return {"ok": True, "changed": changed, "media_dev": mdev, "target_fmt": target_fmt, "actions": actions}
+
+
 DEFAULT_SPATIAL_MODEL_PATH = DEFAULT_MODEL_PATH.parent / "vp6_multitask_rgb_model.json"
 AVAIL_TOPIC = "kukui/vp6_npu/proximity/availability"
 LINE_TIME_US = 24.0
@@ -497,6 +632,16 @@ class V4L2Cam:
         if vdev != video_dev:
             LOG.info("Resolved camera V4L2 device '%s' -> %s", video_dev, vdev)
         self._vdev = vdev
+        media_res = ensure_camera_media_pipeline()
+        if media_res.get("changed"):
+            LOG.info(
+                "Aligned camera media pipeline (%s -> %s, actions=%s)",
+                media_res.get("media_dev"),
+                media_res.get("target_fmt"),
+                ",".join(str(a) for a in media_res.get("actions", ())),
+            )
+        elif not media_res.get("ok"):
+            LOG.warning("Camera media pipeline alignment skipped/failed: %s", media_res.get("reason"))
         self._cam = lib.v4l2_cam_open(vdev.encode("utf-8"), subdev_path.encode("utf-8"))
         if not self._cam:
             raise RuntimeError(f"Failed to open persistent V4L2 camera ({vdev})")
