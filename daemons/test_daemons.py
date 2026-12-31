@@ -874,12 +874,39 @@ def test_vad_proxy_observability_metrics() -> None:
     print("  [PASS] VP6 proxy observability metrics (percentiles/latch/rate/errors) OK")
 
 
+def test_resolve_camera_video_dev() -> None:
+    """Verify dynamic V4L2 camera resolution survives device index shifts."""
+    import tempfile
+    from pathlib import Path
+
+    from vp6_proximity import resolve_camera_video_dev
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for node, name in (
+            ("video0", "mtk-cam-p1 meta input"),
+            ("video1", "mtk-mdp3:m2m"),
+            ("video2", "mtk-cam-p1 main stream"),
+        ):
+            d = root / node
+            d.mkdir()
+            (d / "name").write_text(name + "\n", encoding="utf-8")
+
+        assert resolve_camera_video_dev("auto", sysfs_root=tmp) == "/dev/video2"
+        # Wrong explicit node pointing to mtk-mdp3:m2m auto-recovers to main stream
+        assert resolve_camera_video_dev("/dev/video1", sysfs_root=tmp) == "/dev/video2"
+        # Explicit valid camera node is preserved
+        assert resolve_camera_video_dev("/dev/video0", sysfs_root=tmp) == "/dev/video0"
+    print("  [PASS] V4L2 dynamic camera node resolution OK")
+
+
 if __name__ == "__main__":
     test_mqtt_lite_reliability()
     test_ae_and_earcon_logic()
     test_multiview_confusion_matrix()
     test_fusion_and_vad_gate_policy()
     test_vad_proxy_observability_metrics()
+    test_resolve_camera_video_dev()
     test_vad_core0()
     test_microwakeword_core0()
     test_proximity_core1()

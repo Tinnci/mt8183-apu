@@ -54,7 +54,43 @@ except ImportError:  # pragma: no cover - standalone fallback
 
 LOG = logging.getLogger("vp6-proximity")
 
-DEFAULT_VIDEO_DEV = "/dev/video1"
+DEFAULT_VIDEO_DEV = "auto"
+CAMERA_NODE_NAMES = ("mtk-cam-p1 main stream",)
+
+
+def resolve_camera_video_dev(
+    video_dev: str = DEFAULT_VIDEO_DEV,
+    *,
+    sysfs_root: str = "/sys/class/video4linux",
+) -> str:
+    """Resolve the active camera V4L2 capture node by sysfs name instead of fixed index."""
+    if video_dev and video_dev != "auto" and video_dev.startswith("/dev/"):
+        name_path = Path(sysfs_root) / Path(video_dev).name / "name"
+        try:
+            dev_name = name_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            dev_name = ""
+        # Respect an explicit path when it is already a camera stream node or sysfs is absent.
+        if not dev_name or "cam" in dev_name:
+            return video_dev
+
+    candidates: list[tuple[int, str]] = []
+    for entry in sorted(glob.glob(f"{sysfs_root}/video*")):
+        name_file = Path(entry) / "name"
+        try:
+            name = name_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        low = name.lower()
+        dev_path = f"/dev/{Path(entry).name}"
+        if name in CAMERA_NODE_NAMES or low in CAMERA_NODE_NAMES:
+            candidates.append((0, dev_path))
+        elif "cam" in low and "main stream" in low:
+            candidates.append((1, dev_path))
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+    return video_dev if (video_dev and video_dev.startswith("/dev/")) else "/dev/video1"
 DEFAULT_SPATIAL_MODEL_PATH = DEFAULT_MODEL_PATH.parent / "vp6_multitask_rgb_model.json"
 AVAIL_TOPIC = "kukui/vp6_npu/proximity/availability"
 LINE_TIME_US = 24.0
@@ -457,7 +493,10 @@ class V4L2Cam:
         lib.v4l2_cam_close.argtypes = [ctypes.c_void_p]
 
         self._lib = lib
-        vdev = video_dev if video_dev.startswith("/dev/") else DEFAULT_VIDEO_DEV
+        vdev = resolve_camera_video_dev(video_dev)
+        if vdev != video_dev:
+            LOG.info("Resolved camera V4L2 device '%s' -> %s", video_dev, vdev)
+        self._vdev = vdev
         self._cam = lib.v4l2_cam_open(vdev.encode("utf-8"), subdev_path.encode("utf-8"))
         if not self._cam:
             raise RuntimeError(f"Failed to open persistent V4L2 camera ({vdev})")
